@@ -359,6 +359,16 @@ impl Controller {
                 for p in self.players.values_mut() { p.quality_dirty = true; }
             }
             Action::SetWindowMute { session, muted } => self.set_window_mute(session, muted)?,
+            Action::SetStreamMonitor { monitor } => {
+                if let Some(id) = monitor.clone() {
+                    if !crate::monitor::is_available(&self.app, id) {
+                        return Err("That display is unavailable. Choose a connected display.".into());
+                    }
+                }
+                let mut settings = self.settings.clone();
+                settings.stream_monitor = monitor;
+                self.save(settings)?;
+            }
             Action::SetDemo { demo } => {
                 // Idempotent updates must not restart recovery while a token is rotating.
                 if demo == self.settings.demo { return Ok(()); }
