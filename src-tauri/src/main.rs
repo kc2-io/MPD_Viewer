@@ -5,6 +5,7 @@ mod controller;
 mod credential_store;
 mod viewer_mode;
 mod model;
+mod monitor;
 mod player;
 mod window_audio;
 mod storage;
@@ -19,11 +20,18 @@ use model::{Action, Report, View};
 use tauri::{Manager, State, WebviewWindow, WindowEvent};
 use tokio::sync::{mpsc, oneshot, watch};
 
+#[derive(serde::Serialize)]
+struct ManagerView {
+    #[serde(flatten)]
+    view: View,
+    stream_monitors: Vec<monitor::MonitorOption>,
+}
+
 #[tauri::command]
-fn get_state(window: WebviewWindow, state: State<'_, Handle>) -> Result<View, String> {
+fn get_state(window: WebviewWindow, state: State<'_, Handle>) -> Result<ManagerView, String> {
     if window.label() != "main" { return Err("Manager command denied.".into()); }
     let view = state.view.borrow().clone();
-    Ok(view)
+    Ok(ManagerView { view, stream_monitors: monitor::options(&window) })
 }
 
 #[tauri::command]
