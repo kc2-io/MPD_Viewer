@@ -187,10 +187,26 @@ impl Host {
         let demo = settings.demo;
         #[cfg(not(feature = "e2e-tests"))]
         let mode = self.mode;
+        let target = crate::monitor::target(app, settings.stream_monitor.clone());
+        // Stagger consecutive opens so earlier players keep an exposed title bar.
+        let inset = [12.0, 40.0, 68.0, 96.0][(id % 4) as usize];
+        let (width, height) = target.as_ref().map_or((1180.0, 720.0), |monitor| {
+            let area = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
+            // Leave room for the frame and title bar on smaller displays.
+            ((area.width - inset - 20.0).clamp(430.0, 1180.0), (area.height - inset - 36.0).clamp(480.0, 720.0))
+        });
+        let position_before_show = cfg!(windows) && target.is_some();
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(initial_url))
             .title(window_title(login, settings.demo, None))
-            .inner_size(1180.0, 720.0).min_inner_size(430.0, 480.0)
-            .focused(false).visible(!native_mute);
+            .inner_size(width, height).min_inner_size(430.0, 480.0)
+            .focused(false).visible(!native_mute && !position_before_show);
+        #[cfg(not(windows))]
+        let builder = if let Some(monitor) = target {
+            // Supply target-scale logical coordinates at creation, so showing
+            // the player does not take focus from the manager on macOS.
+            let origin = monitor.work_area().position.to_logical::<f64>(monitor.scale_factor());
+            builder.position(origin.x + inset, origin.y + inset)
+        } else { builder };
         #[cfg(feature = "e2e-tests")]
         let builder = crate::e2e::isolate(builder);
         #[cfg(feature = "e2e-tests")]
@@ -222,12 +238,24 @@ impl Host {
             .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
             .on_download(|_, _| false)
             .build().map_err(|e| format!("Could not create player: {e}"))?;
+        #[cfg(windows)]
+        if let Some(monitor) = target {
+            // Win32 positions use desktop pixels, including negative origins.
+            let position = monitor.work_area().position;
+            let inset = (inset * monitor.scale_factor()).round() as i32;
+            let _ = window.set_position(tauri::PhysicalPosition::new(position.x + inset, position.y + inset));
+        }
         if native_mute {
             initialize_native_page(settings.muted,
                 |muted| crate::window_audio::set_muted(&window, muted),
                 || window.navigate(url).map_err(|error| error.to_string()),
                 || window.show().map_err(|error| error.to_string()),
                 || { let _ = window.destroy(); })?;
+        } else if position_before_show {
+            window.show().map_err(|error| {
+                let _ = window.destroy();
+                format!("Could not show player: {error}")
+            })?;
         }
         Ok(label)
     }
