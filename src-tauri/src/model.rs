@@ -16,12 +16,13 @@ pub struct Settings {
     pub volume: u8,
     pub muted: bool,
     pub preferred_quality: String,
+    pub stream_monitor: Option<String>,
     pub demo: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self { schema: 1, favorites: vec![], limit: 3, rescan_minutes: 1, volume: 25,
-            muted: false, preferred_quality: "auto".into(), demo: true }
+            muted: false, preferred_quality: "auto".into(), stream_monitor: None, demo: true }
     }
 }
 impl Settings {
@@ -60,6 +61,7 @@ pub enum Action {
     SetTimer { login: String, minutes: Option<u32> },
     SetAudio { volume: u8, muted: bool },
     SetQuality { quality: String },
+    SetStreamMonitor { monitor: Option<String> },
     SetWindowMute { session: Option<u64>, muted: bool },
     SetDemo { demo: bool },
     DemoLive { login: String, live: bool },
