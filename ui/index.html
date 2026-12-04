@@ -30,6 +30,11 @@
     <aside>
       <section class="panel settings-panel">
         <h2>Session settings</h2>
+        <label for="stream-monitor">Open new streams on</label>
+        <select id="stream-monitor" aria-describedby="stream-monitor-hint">
+          <option value="">Same as main app</option>
+        </select>
+        <p class="hint" id="stream-monitor-hint">Applies when a new stream window opens.</p>
         <label for="source">Live-status source</label><select id="source"><option value="demo">Demo · simulated channels</option><option value="twitch">Twitch</option></select>
         <label for="limit">Maximum open sessions</label><input id="limit" type="number" min="1" max="1000" step="1" value="3"><p class="hint">Your limit, not a verified Twitch counting rule.</p>
         <label for="rescan">Live-status rescan interval (minutes)</label><input id="rescan" type="number" min="1" max="60" step="1" value="1" aria-describedby="rescan-hint"><p class="hint" id="rescan-hint">Automatic Twitch checks use this interval. Check now remains available.</p>
