@@ -16,6 +16,13 @@ fn id(monitor: &Monitor) -> String {
     // Some platforms return identical names for multiple displays. Use the
     // desktop position to distinguish them without relying on enumeration order.
     let position = monitor.position();
+    #[cfg(target_os = "macos")]
+    {
+        // Tao scales each display's origin independently, so equal physical
+        // coordinates can represent different logical origins at different scales.
+        format!("{}:{}:{}:{name}", position.x, position.y, monitor.scale_factor())
+    }
+    #[cfg(not(target_os = "macos"))]
     format!("{}:{}:{name}", position.x, position.y)
 }
 

@@ -6,6 +6,20 @@ use crate::model::{Settings, ViewerCapabilities, ViewerCount};
 use crate::viewer_mode::{self, ViewerMode};
 
 const TWITCH_PAGE_ROOT: &str = "https://www.twitch.tv/";
+const PLAYER_MIN_SIZE: (f64, f64) = (430.0, 480.0);
+const PLAYER_DEFAULT_SIZE: (f64, f64) = (1180.0, 720.0);
+
+fn player_bounds(area: tauri::LogicalSize<f64>, id: u64) -> (f64, f64, f64) {
+    // Leave room for the window frame and preserve the stagger where it fits.
+    let usable_width = area.width - 20.0;
+    let usable_height = area.height - 36.0;
+    let stagger = [12.0_f64, 40.0, 68.0, 96.0][(id % 4) as usize];
+    let inset = stagger.min((usable_width - PLAYER_MIN_SIZE.0)
+        .min(usable_height - PLAYER_MIN_SIZE.1).max(0.0));
+    let width = (usable_width - inset).clamp(PLAYER_MIN_SIZE.0, PLAYER_DEFAULT_SIZE.0);
+    let height = (usable_height - inset).clamp(PLAYER_MIN_SIZE.1, PLAYER_DEFAULT_SIZE.1);
+    (inset, width, height)
+}
 
 pub struct Host {
     local: Url,
@@ -188,17 +202,13 @@ impl Host {
         #[cfg(not(feature = "e2e-tests"))]
         let mode = self.mode;
         let target = crate::monitor::target(app, settings.stream_monitor.clone());
-        // Stagger consecutive opens so earlier players keep an exposed title bar.
-        let inset = [12.0, 40.0, 68.0, 96.0][(id % 4) as usize];
-        let (width, height) = target.as_ref().map_or((1180.0, 720.0), |monitor| {
-            let area = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
-            // Leave room for the frame and title bar on smaller displays.
-            ((area.width - inset - 20.0).clamp(430.0, 1180.0), (area.height - inset - 36.0).clamp(480.0, 720.0))
+        let (inset, width, height) = target.as_ref().map_or((0.0, PLAYER_DEFAULT_SIZE.0, PLAYER_DEFAULT_SIZE.1), |monitor| {
+            player_bounds(monitor.work_area().size.to_logical::<f64>(monitor.scale_factor()), id)
         });
         let position_before_show = cfg!(windows) && target.is_some();
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(initial_url))
             .title(window_title(login, settings.demo, None))
-            .inner_size(width, height).min_inner_size(430.0, 480.0)
+            .inner_size(width, height).min_inner_size(PLAYER_MIN_SIZE.0, PLAYER_MIN_SIZE.1)
             .focused(false).visible(!native_mute && !position_before_show);
         #[cfg(not(windows))]
         let builder = if let Some(monitor) = target {
@@ -331,6 +341,19 @@ pub fn window_mute(app: &AppHandle, label: &str, muted: bool) -> Result<(), Stri
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn player_stagger_respects_the_work_area_and_minimum_window_size() {
+        for (width, height, expected) in [
+            (1920.0, 1080.0, (96.0, 1180.0, 720.0)),
+            (700.0, 560.0, (44.0, 636.0, 480.0)),
+            (470.0, 900.0, (20.0, 430.0, 720.0)),
+            (420.0, 450.0, (0.0, 430.0, 480.0)),
+        ] {
+            assert_eq!(player_bounds(tauri::LogicalSize::new(width, height), 3), expected);
+        }
+    }
+
     #[test]
     fn chat_navigation_is_bound_to_assignment_and_parent() {
         let light = "https://www.twitch.tv/embed/alpha/chat?parent=parent.mpdviewer.com";
