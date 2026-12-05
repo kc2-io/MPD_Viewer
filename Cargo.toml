@@ -2,7 +2,7 @@
 members = ["crates/core", "crates/twitch", "src-tauri"]
 default-members = ["crates/core", "crates/twitch"]
 resolver = "2"
-exclude = ["vendor/tiny_http"]
+exclude = ["vendor/tiny_http", "vendor/tauri-plugin-wdio-webdriver"]
 
 [workspace.package]
 version = "0.1.0-alpha.8"
@@ -16,3 +16,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 
 [patch.crates-io]
 tiny_http = { path = "vendor/tiny_http" }
+tauri-plugin-wdio-webdriver = { path = "vendor/tauri-plugin-wdio-webdriver" }
