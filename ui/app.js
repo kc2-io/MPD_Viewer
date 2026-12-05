@@ -2,6 +2,8 @@ import { playbackLabel, rescanLabel, secondsAgo, viewerCountLabel, timerLabel } 
 const $ = id => document.getElementById(id);
 let state, listKey = '', playersKey = '', dragging = null, moving = false, rankRecovery = null, refreshTask = null, audioTimer, localError = null;
 const native = () => window.__TAURI__?.core;
+let streamMonitorOptionsKey = '';
+let savingStreamMonitor = false;
 function showError(error) { localError = String(error); $('error-text').textContent = localError; $('error').hidden = false; }
 async function act(action) {
   try {
@@ -194,6 +196,29 @@ function players(s) {
   if(focusKey) Array.from($('players').querySelectorAll('[data-player-action][data-session]'))
     .find(control=>control.dataset.playerAction===focusKey[0]&&control.dataset.session===focusKey[1])?.focus();
 }
+function renderStreamMonitor(s) {
+  if (savingStreamMonitor) return;
+  const control = $('stream-monitor');
+  const monitors = s.stream_monitors ?? [];
+  const saved = s.settings.stream_monitor ?? '';
+  const unavailable = saved !== '' && !monitors.some(monitor => monitor.id === saved);
+  const key = JSON.stringify([monitors, unavailable ? saved : null]);
+  if (key !== streamMonitorOptionsKey) {
+    streamMonitorOptionsKey = key;
+    control.replaceChildren(new Option('Same as main app', ''),
+      ...monitors.map(monitor => new Option(monitor.label, monitor.id)));
+    if (unavailable) {
+      const disconnected = new Option('Saved display unavailable', saved);
+      disconnected.disabled = true;
+      control.append(disconnected);
+    }
+  }
+  if (control.value !== saved) control.value = saved;
+  $('stream-monitor-hint').textContent = unavailable
+    ? 'New windows use the main app’s display while the saved display is unavailable.'
+    : 'Applies when a new stream window opens.';
+}
+
 function render(s) {
   state=s;
   if(document.activeElement!==$('layout'))$('layout').value=s.layout_pending??s.settings.viewer_layout??'standalone';
@@ -213,6 +238,7 @@ function render(s) {
   $('demo-note').textContent=s.settings.demo?'Demo switches simulate live status. No Twitch streams or viewers are created.':'Unknown or stale channels are not opened. Existing players survive temporary API failures.';
   if(document.activeElement!==$('source'))$('source').value=s.settings.demo?'demo':'twitch';
   if(document.activeElement!==$('quality'))$('quality').value=s.settings.preferred_quality??'auto';
+  renderStreamMonitor(s);
   if(document.activeElement!==$('limit'))$('limit').value=s.settings.limit;
   if(document.activeElement!==$('rescan'))$('rescan').value=s.settings.rescan_minutes;
   if(document.activeElement!==$('volume')){$('volume').value=s.settings.volume;$('volume-value').textContent=`${s.settings.volume}%`;}
@@ -270,6 +296,15 @@ $('load-demo').addEventListener('click',()=>act({type:'load_demo'}));
 $('source').addEventListener('change',()=>act({type:'set_demo',demo:$('source').value==='demo'}));
 $('quality').addEventListener('change',()=>act({type:'set_quality',quality:$('quality').value}));
 $('layout').addEventListener('change',()=>act({type:'set_layout',layout:$('layout').value}));
+$('stream-monitor').addEventListener('change',async event=>{
+  const control = event.currentTarget;
+  savingStreamMonitor = true;
+  control.disabled = true;
+  await act({type:'set_stream_monitor',monitor:control.value || null});
+  savingStreamMonitor = false;
+  control.disabled = false;
+  if (state) renderStreamMonitor(state);
+});
 $('limit').addEventListener('change',()=>{const limit=Number($('limit').value);if(Number.isSafeInteger(limit)&&limit>=1&&limit<=1000)act({type:'set_limit',limit});else showError('Set a whole-number limit between 1 and 1000.');});
 $('rescan').addEventListener('change',()=>{const minutes=Number($('rescan').value);if(Number.isSafeInteger(minutes)&&minutes>=1&&minutes<=60)act({type:'set_rescan',minutes});else{showError('Set a live-status rescan interval between 1 and 60 whole minutes.');$('rescan').focus();}});
 $('rescan').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();$('rescan').blur();}});

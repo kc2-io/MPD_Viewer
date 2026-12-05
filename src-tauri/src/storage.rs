@@ -41,6 +41,7 @@ mod tests {
             assert_eq!(settings.limit,2); assert_eq!(settings.volume,40);
             assert_eq!(settings.rescan_minutes,1);
             assert_eq!(settings.preferred_quality,"auto");
+            assert_eq!(settings.stream_monitor, None);
             assert!(settings.muted); assert!(!settings.demo);
             assert_eq!(settings.favorites[0].watch_minutes,None);
             assert_eq!(settings.favorites[0].login,"modpackdad"); assert!(!settings.favorites[0].enabled);
@@ -55,6 +56,18 @@ mod tests {
         let settings=Store::open(Path::new(":memory:")).unwrap().load().unwrap();
         assert_eq!(settings.limit,3); assert_eq!(settings.rescan_minutes,1);
         assert!(settings.demo); assert_eq!(settings.volume,25);
+    }
+
+    #[test]
+    fn stream_monitor_selection_round_trips_and_can_be_cleared() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut settings = store.load().unwrap();
+        assert_eq!(settings.stream_monitor, None);
+        for selection in [Some(r"\\.\DISPLAY2".to_owned()), None] {
+            settings.stream_monitor = selection.clone();
+            store.save(&settings).unwrap();
+            assert_eq!(store.load().unwrap().stream_monitor, selection);
+        }
     }
 }
 

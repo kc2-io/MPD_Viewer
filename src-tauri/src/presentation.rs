@@ -364,7 +364,12 @@ pub fn watch_divider_theme(app: &AppHandle) {
 }
 
 pub fn container(app: &AppHandle, label: &str, title: &str, grid: bool) -> Result<Window, String> {
-    create_container(app, label, title, grid, None)
+    create_container(app, label, title, grid, None, None)
+}
+pub fn standalone_container(app: &AppHandle, label: &str, title: &str, preferred: Option<String>, id: u64, cancel: Option<&Cancel>) -> Result<Window, String> {
+    let target = crate::monitor::target_cancellable(app, preferred, cancel)?.map(|monitor| (monitor, id));
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst) != 0) { return Err("Layout preparation cancelled".into()); }
+    create_container(app, label, title, false, cancel, target)
 }
 fn create_container(
     app: &AppHandle,
@@ -372,6 +377,7 @@ fn create_container(
     title: &str,
     grid: bool,
     cancel: Option<&Cancel>,
+    target: Option<(tauri::Monitor, u64)>,
 ) -> Result<Window, String> {
     let active = || {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst) != 0) {
@@ -385,9 +391,24 @@ fn create_container(
     if crate::e2e::fault("fail_layout_prepare") {
         return Err("Injected fixture container creation failure".into());
     }
-    let (w, h, pos, _scale) = screen(app)?;
+    let (mut w, mut h, mut pos, _scale) = screen(app)?;
+    let mut logical_position = None;
+    if let Some((monitor, id)) = &target {
+        let scale = monitor.scale_factor();
+        let (inset, width, height) = crate::player::player_bounds(monitor.work_area().size.to_logical::<f64>(scale), *id);
+        w = width;
+        h = height;
+        let origin = monitor.work_area().position;
+        let offset = (inset * scale).round() as i32;
+        pos = tauri::PhysicalPosition::new(origin.x + offset, origin.y + offset);
+        let origin = origin.to_logical::<f64>(scale);
+        logical_position = Some((origin.x + inset, origin.y + inset));
+    }
     active()?;
     let mut builder = tauri::window::WindowBuilder::new(app, label);
+    if !cfg!(windows) {
+        if let Some((x, y)) = logical_position { builder = builder.position(x, y); }
+    }
     if grid {
         let theme = app
             .get_window("main")
@@ -419,7 +440,7 @@ fn create_container(
                         if grid { h.min(960.0) } else { h.min(720.0) },
                     ))
                     .map_err(|e| e.to_string())?;
-                window.set_position(pos).map_err(|e| e.to_string())?;
+                if cfg!(windows) || target.is_none() { window.set_position(pos).map_err(|e| e.to_string())?; }
                 Ok(())
             };
             if let Some(cancel) = cancel {
@@ -459,7 +480,7 @@ pub fn prepare_grid_open(
         return Err(GridError::Observation("Grid preparation cancelled".into()));
     }
     if new_grid {
-        create_container(app, grid, "MPD Viewer · Grid", true, Some(cancel))?;
+        create_container(app, grid, "MPD Viewer · Grid", true, Some(cancel), None)?;
     }
     #[cfg(feature = "e2e-tests")]
     grid_open_barrier("delay_grid_open_created", "grid-open-created-waiting")?;
@@ -518,10 +539,14 @@ fn mutate_window(
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let cancel = cancel.clone();
+    // Pending(0) may be claimed by the callback(1) or expired by the waiter(2).
+    // Once claimed, completion must be observed before ownership can be retired.
+    let mutation_state = Arc::new(AtomicU8::new(0));
+    let callback_state = mutation_state.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let dispatch = window.app_handle().clone();
     let callback = move || {
-        let result = if cancel.load(Ordering::SeqCst) != 0 {
+        let result = if callback_state.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() || cancel.load(Ordering::SeqCst) != 0 {
             #[cfg(feature = "e2e-tests")]
             if crate::e2e::fault("delay_grid_mutation")
                 || crate::e2e::root().join("grid-mutation-delayed").exists()
@@ -553,9 +578,44 @@ fn mutate_window(
             .run_on_main_thread(callback)
             .map_err(|e| e.to_string())?;
     }
-    rx.recv_timeout(std::time::Duration::from_secs(5))
-        .map_err(|_| GridError::Observation("Grid mutation timed out".into()))?
-        .map_err(GridError::Observation)
+    wait_mutation(rx, &mutation_state, std::time::Duration::from_secs(5))
+}
+
+fn wait_mutation(rx: std::sync::mpsc::Receiver<Result<(), String>>, mutation_state: &AtomicU8, timeout: std::time::Duration) -> Result<(), GridError> {
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result.map_err(GridError::Observation),
+        Err(_) => {
+            if mutation_state.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                Err(GridError::Observation("Grid mutation timed out".into()))
+            } else {
+                rx.recv().map_err(|_| GridError::Observation("Grid mutation completion unavailable".into()))?.map_err(GridError::Observation)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mutation_fence_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn timeout_expires_pending_callback() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let state = AtomicU8::new(0);
+        assert!(wait_mutation(rx, &state, Duration::from_millis(5)).is_err());
+        assert!(state.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err());
+    }
+
+    #[test]
+    fn timeout_waits_for_claimed_callback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = AtomicU8::new(1);
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(20)); tx.send(Ok(())).unwrap(); });
+        let start = std::time::Instant::now();
+        assert!(wait_mutation(rx, &state, Duration::from_millis(5)).is_ok());
+        assert!(start.elapsed() >= Duration::from_millis(15));
+    }
 }
 fn arrange_observed(
     app: &AppHandle,
@@ -903,6 +963,7 @@ pub fn switch(
     revision: u64,
     labels: &[String],
     cancel: &Cancel,
+    stream_monitor: Option<String>,
 ) -> Result<MoveOutcome, MoveFailure> {
     if target == ViewerLayout::Grid {
         preflight(
@@ -936,11 +997,13 @@ pub fn switch(
     let prepared = (|| -> Result<(), String> {
         if target == ViewerLayout::Standalone {
             for (index, label) in labels.iter().enumerate() {
-                targets.push(container(
+                targets.push(standalone_container(
                     app,
                     &format!("viewer-standalone-{revision}-{index}"),
                     &format!("{label} · MPD Viewer"),
-                    false,
+                    stream_monitor.clone(),
+                    index as u64,
+                    Some(cancel),
                 )?);
             }
         }

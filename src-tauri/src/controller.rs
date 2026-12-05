@@ -451,6 +451,16 @@ impl Controller {
                 for p in self.players.values_mut() { p.quality_dirty = true; }
             }
             Action::SetWindowMute { session, muted } => self.set_window_mute(session, muted)?,
+            Action::SetStreamMonitor { monitor } => {
+                if let Some(id) = monitor.clone() {
+                    if !crate::monitor::is_available(&self.app, id) {
+                        return Err("That display is unavailable. Choose a connected display.".into());
+                    }
+                }
+                let mut settings = self.settings.clone();
+                settings.stream_monitor = monitor;
+                self.save(settings)?;
+            }
             Action::SetDemo { demo } => {
                 // Idempotent updates must not restart recovery while a token is rotating.
                 if demo == self.settings.demo { return Ok(()); }
@@ -659,8 +669,9 @@ impl Controller {
         let labels = self.ordered_labels();
         let app = self.app.clone();
         let tx = self.tx.clone();
+        let stream_monitor = self.settings.stream_monitor.clone();
         std::thread::spawn(move || {
-            let result = crate::presentation::switch(&app, target, revision, &labels, &cancel);
+            let result = crate::presentation::switch(&app, target, revision, &labels, &cancel, stream_monitor);
             tauri::async_runtime::spawn(async move {
                 let _ = tx
                     .send(Message::LayoutFinished {
@@ -986,7 +997,7 @@ impl Controller {
         let before: HashSet<_>=self.rotation.turns.iter().filter(|(_,t)| t.overdue()).map(|(l,_)| l.clone()).collect();
         self.rotation.advance(elapsed,self.mode==Mode::Running,&assigned);
         let reached: Vec<_>=self.rotation.turns.iter().filter(|(l,t)| t.overdue() && !before.contains(*l)).map(|(l,_)| l.clone()).collect();
-        for login in reached { self.log(format!("Timer reached for {login}; waiting for an eligible live alternative.")); }
+        for login in reached { self.log(format!("Timer reached for {login}.")); }
     }
     fn reconcile(&mut self) {
         self.advance_timers();
@@ -1022,6 +1033,13 @@ impl Controller {
                     self.skipped.get(&f.login).is_none() || self.skipped.get(&f.login) != broadcast
                 }).take(self.settings.limit).map(|f| f.login.clone()).collect(),
         };
+        if self.mode == Mode::Running {
+            for (login, turn) in &before.turns {
+                if turn.overdue() && self.rotation.turns.get(login).is_some_and(|t| t.elapsed.is_zero()) {
+                    self.log(format!("No other live favorite; restarting {login}'s timer."));
+                }
+            }
+        }
         if self.grid_work.as_ref().and_then(|w|w.opening.as_ref()).is_some_and(|o|!self.grid_open_current(o,&desired)) {
             self.cancel_grid_work();
         }
@@ -1113,7 +1131,7 @@ impl Controller {
                 let id=self.next_id;
                 let label=self.host.label(id,self.settings.demo);
                 let result=(|| -> Result<(tauri::Window,tauri::Rect),String> {
-                    let window=crate::presentation::container(&self.app,&label,&player::window_title(&login,self.settings.demo,None),false)?;
+                    let window=crate::presentation::standalone_container(&self.app,&label,&player::window_title(&login,self.settings.demo,None),self.settings.stream_monitor.clone(),id,None)?;
                     let size=window.inner_size().map_err(|e|e.to_string())?
                         .to_logical::<f64>(window.scale_factor().map_err(|e|e.to_string())?);
                     Ok((window,tauri::Rect {position:tauri::LogicalPosition::new(0.0,0.0).into(),size:size.into()}))
