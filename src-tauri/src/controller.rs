@@ -359,6 +359,16 @@ impl Controller {
                 for p in self.players.values_mut() { p.quality_dirty = true; }
             }
             Action::SetWindowMute { session, muted } => self.set_window_mute(session, muted)?,
+            Action::SetStreamMonitor { monitor } => {
+                if let Some(id) = monitor.clone() {
+                    if !crate::monitor::is_available(&self.app, id) {
+                        return Err("That display is unavailable. Choose a connected display.".into());
+                    }
+                }
+                let mut settings = self.settings.clone();
+                settings.stream_monitor = monitor;
+                self.save(settings)?;
+            }
             Action::SetDemo { demo } => {
                 // Idempotent updates must not restart recovery while a token is rotating.
                 if demo == self.settings.demo { return Ok(()); }
@@ -478,7 +488,7 @@ impl Controller {
         let before: HashSet<_>=self.rotation.turns.iter().filter(|(_,t)| t.overdue()).map(|(l,_)| l.clone()).collect();
         self.rotation.advance(elapsed,self.mode==Mode::Running,&assigned);
         let reached: Vec<_>=self.rotation.turns.iter().filter(|(l,t)| t.overdue() && !before.contains(*l)).map(|(l,_)| l.clone()).collect();
-        for login in reached { self.log(format!("Timer reached for {login}; waiting for an eligible live alternative.")); }
+        for login in reached { self.log(format!("Timer reached for {login}.")); }
     }
     fn reconcile(&mut self) {
         self.advance_timers();
@@ -510,6 +520,13 @@ impl Controller {
                     self.skipped.get(&f.login).is_none() || self.skipped.get(&f.login) != broadcast
                 }).take(self.settings.limit).map(|f| f.login.clone()).collect(),
         };
+        if self.mode == Mode::Running {
+            for (login, turn) in &before.turns {
+                if turn.overdue() && self.rotation.turns.get(login).is_some_and(|t| t.elapsed.is_zero()) {
+                    self.log(format!("No other live favorite; restarting {login}'s timer."));
+                }
+            }
+        }
         let closing: Vec<_> = self.players.values().filter(|p| !desired.contains(&p.login)).map(|p| p.id).collect();
         for id in closing { self.close(id); }
         if before.pending.is_none() {
