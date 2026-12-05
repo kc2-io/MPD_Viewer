@@ -9,7 +9,7 @@
 <main>
   <div id="error" class="error" role="alert" hidden><span id="error-text"></span><button id="dismiss-error" aria-label="Dismiss error">Dismiss</button></div>
   <section class="panel workspace-panel">
-    <div class="section-header"><div><h2>Player sessions</h2><p>Separate native windows in this POC. Focus a player to watch or interact with it.</p></div><span class="tag">PLAYBACK ≠ VIEWER CREDIT</span></div>
+    <div class="section-header"><div><h2>Player sessions</h2><p id="layout-description">Separate native viewer windows. Focus a player to watch or interact with it.</p></div><span class="tag">PLAYBACK ≠ VIEWER CREDIT</span></div>
     <div id="players" class="players"></div><div id="empty-players" class="empty compact">Press Start to open the highest-priority live favorites.</div>
   </section>
   <section class="metrics" aria-label="Session summary">
@@ -30,6 +30,8 @@
     <aside>
       <section class="panel settings-panel">
         <h2>Session settings</h2>
+        <label for="layout">Viewer layout</label><select id="layout"><option value="standalone">Standalone windows</option><option value="grid">Grid · one viewer window</option></select>
+        <p class="hint" id="layout-status" role="status" aria-live="polite">Layout changes retain the current viewers.</p>
         <label for="stream-monitor">Open new streams on</label>
         <select id="stream-monitor" aria-describedby="stream-monitor-hint">
           <option value="">Same as main app</option>

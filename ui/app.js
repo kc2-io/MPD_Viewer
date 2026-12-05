@@ -221,6 +221,10 @@ function renderStreamMonitor(s) {
 
 function render(s) {
   state=s;
+  if(document.activeElement!==$('layout'))$('layout').value=s.layout_pending??s.settings.viewer_layout??'standalone';
+  $('layout').disabled=s.players.some(p=>p.closing)||Boolean(s.layout_pending&&s.mode==='stopped');
+  $('layout-description').textContent=s.settings.viewer_layout==='grid'?'One grid window in priority order. Focus a player to interact with it.':'Separate native viewer windows. Focus a player to watch or interact with it.';
+  $('layout-status').textContent=s.layout_pending?'Changing layout… Stop remains available.':'Layout changes retain viewers. If selected viewers cannot fit, resize or use Standalone. Closing the grid stops monitoring.';
   $('run-status').textContent=s.mode==='running'?'Running':s.mode==='paused'?'Automation paused':'Stopped';
   $('run-status').className=`pill ${s.mode}`;
   $('start').textContent=s.mode==='paused'?'Resume':'Start'; $('start').disabled=s.mode==='running';
@@ -291,6 +295,7 @@ $('refresh').addEventListener('click',()=>act({type:'refresh'}));
 $('load-demo').addEventListener('click',()=>act({type:'load_demo'}));
 $('source').addEventListener('change',()=>act({type:'set_demo',demo:$('source').value==='demo'}));
 $('quality').addEventListener('change',()=>act({type:'set_quality',quality:$('quality').value}));
+$('layout').addEventListener('change',()=>act({type:'set_layout',layout:$('layout').value}));
 $('stream-monitor').addEventListener('change',async event=>{
   const control = event.currentTarget;
   savingStreamMonitor = true;
