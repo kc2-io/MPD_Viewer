@@ -7,7 +7,7 @@ pub struct MonitorOption {
     label: String,
 }
 
-fn id(monitor: &Monitor) -> String {
+pub(crate) fn id(monitor: &Monitor) -> String {
     let name = monitor.name().map_or("", String::as_str);
     if cfg!(windows) && !name.is_empty() {
         return name.to_owned();
@@ -56,9 +56,32 @@ fn find(window: &WebviewWindow, requested: &str) -> Option<Monitor> {
 fn with_manager<T: Send + 'static>(app: &AppHandle, cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicU8>>, query: impl FnOnce(WebviewWindow) -> Option<T> + Send + 'static) -> Result<Option<T>, String> {
     let (send, receive) = std::sync::mpsc::channel();
     let handle = app.clone();
-    app.run_on_main_thread(move || {
+    #[cfg(feature = "e2e-tests")]
+    let delay = cancel.is_some() && crate::e2e::fault("delay_standalone_monitor");
+    #[cfg(not(feature = "e2e-tests"))]
+    let delay = false;
+    let callback = move || {
         let _ = send.send(handle.get_webview_window("main").and_then(query));
-    }).map_err(|e| e.to_string())?;
+        #[cfg(feature = "e2e-tests")]
+        if delay { let _ = std::fs::write(crate::e2e::root().join("standalone-monitor-callback-completed"), b"fixture"); }
+    };
+    if delay {
+        #[cfg(feature = "e2e-tests")]
+        std::fs::write(crate::e2e::root().join("standalone-monitor-delayed"), b"fixture").map_err(|e| e.to_string())?;
+        let dispatcher = app.clone();
+        std::thread::spawn(move || {
+            #[cfg(feature = "e2e-tests")]
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !crate::e2e::root().join("standalone-monitor-release").exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            let _ = dispatcher.run_on_main_thread(callback);
+        });
+    } else {
+        app.run_on_main_thread(callback).map_err(|e| e.to_string())?;
+    }
     wait_observation(receive, cancel, std::time::Duration::from_secs(2))
 }
 

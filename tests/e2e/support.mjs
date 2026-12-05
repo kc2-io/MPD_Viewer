@@ -279,11 +279,11 @@ export class Desktop {
       });
     });
     let spawnError; child.on('error', error => { spawnError = error; });
-    await until(() => { if (spawnError) throw spawnError; return exited(child); }, 'Native grid probe did not exit', 105000);
+    await until(() => { if (spawnError) throw spawnError; return exited(child); }, 'Native grid probe did not exit', 125000);
     await this.flushLogs();
     const report = JSON.parse(await readFile(path.join(this.root, 'grid-probe.json'), 'utf8'));
     await writeFile(path.join(this.output, `grid-${scenario}.json`), sanitize(JSON.stringify(report, null, 2)));
-    if (child.exitCode !== 0 || report.passed !== true || report.origin !== 'isolated-local-fixtures' || report.result?.retained_document !== true || report.result?.ipc_isolation !== true || report.result?.live_twitch !== false) {
+    if (child.exitCode !== 0 || report.passed !== true || report.origin !== 'isolated-local-fixtures' || report.result?.retained_document !== true || report.result?.ipc_isolation !== true || report.result?.missing_monitor_fallback !== true || report.result?.stop_during_standalone_preparation !== true || report.result?.stop_during_monitor_observation !== true || typeof report.result?.standalone_selected_distinct_display !== 'boolean' || report.result?.live_twitch !== false) {
       throw new Error(`Native grid probe failed; see grid-${scenario}.json and ${path.basename(logFile)}`);
     }
   }

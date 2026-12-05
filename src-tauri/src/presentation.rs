@@ -538,6 +538,8 @@ fn mutate_window(
 ) -> Result<(), GridError> {
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
+    #[cfg(feature = "e2e-tests")]
+    let standalone_fixture = label.starts_with("viewer-standalone-");
     let cancel = cancel.clone();
     // Pending(0) may be claimed by the callback(1) or expired by the waiter(2).
     // Once claimed, completion must be observed before ownership can be retired.
@@ -548,11 +550,15 @@ fn mutate_window(
     let callback = move || {
         let result = if callback_state.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() || cancel.load(Ordering::SeqCst) != 0 {
             #[cfg(feature = "e2e-tests")]
-            if crate::e2e::fault("delay_grid_mutation")
-                || crate::e2e::root().join("grid-mutation-delayed").exists()
             {
-                let _ =
-                    std::fs::write(crate::e2e::root().join("grid-mutation-skipped"), b"fixture");
+                let (fault, delayed_marker, skipped_marker) = if standalone_fixture {
+                    ("delay_standalone_mutation", "standalone-mutation-delayed", "standalone-mutation-skipped")
+                } else {
+                    ("delay_grid_mutation", "grid-mutation-delayed", "grid-mutation-skipped")
+                };
+                if crate::e2e::fault(fault) || crate::e2e::root().join(delayed_marker).exists() {
+                    let _ = std::fs::write(crate::e2e::root().join(skipped_marker), b"fixture");
+                }
             }
             Err("Grid arrangement cancelled".into())
         } else if let Some(window) = app.get_window(&label) {
@@ -563,12 +569,12 @@ fn mutate_window(
         let _ = tx.send(result);
     };
     #[cfg(feature = "e2e-tests")]
-    let delayed = crate::e2e::fault("delay_grid_mutation");
+    let delayed = crate::e2e::fault(if standalone_fixture { "delay_standalone_mutation" } else { "delay_grid_mutation" });
     #[cfg(not(feature = "e2e-tests"))]
     let delayed = false;
     if delayed {
         #[cfg(feature = "e2e-tests")]
-        let _ = std::fs::write(crate::e2e::root().join("grid-mutation-delayed"), b"fixture");
+        let _ = std::fs::write(crate::e2e::root().join(if standalone_fixture { "standalone-mutation-delayed" } else { "grid-mutation-delayed" }), b"fixture");
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(6));
             let _ = dispatch.run_on_main_thread(callback);

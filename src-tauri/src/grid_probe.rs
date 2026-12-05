@@ -83,6 +83,26 @@ pub fn script() -> &'static str {
 fn state(app: &AppHandle) -> View {
     app.state::<Handle>().view.borrow().clone()
 }
+async fn current_monitor_id(app: &AppHandle, window: &tauri::Window) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let window = window.clone();
+    app.run_on_main_thread(move || {
+        let result = window.current_monitor().map_err(|e| e.to_string())
+            .and_then(|monitor| monitor.map(|m| crate::monitor::id(&m)).ok_or("Monitor unavailable".into()));
+        let _ = tx.send(result);
+    }).map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(5), rx).await
+        .map_err(|_| "Monitor query timed out".to_owned())?
+        .map_err(|e| e.to_string())?
+}
+async fn wait_monitor_id(app: &AppHandle, window: &tauri::Window, expected: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if current_monitor_id(app, window).await.as_deref() == Ok(expected) { return Ok(()); }
+        if Instant::now() >= deadline { return Err("Window did not reach the expected monitor".into()); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 async fn action(app: &AppHandle, action: Action) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.state::<Handle>()
@@ -659,6 +679,31 @@ async fn run(app: &AppHandle) -> Result<serde_json::Value, String> {
     manager.set_theme(None).map_err(|e| e.to_string())?;
     std::fs::write(crate::e2e::root().join("grid-ready"), b"fixture").map_err(|e| e.to_string())?;
     tokio::time::sleep(Duration::from_secs(2)).await;
+    // Prefer a physically distinct display when the fixture host exposes one;
+    // single-display runners still verify the saved-monitor transition.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_for_monitors = app.clone();
+    app.run_on_main_thread(move || {
+        let result = (|| -> Result<(String, String, bool), String> {
+            let manager = app_for_monitors.get_window("main").ok_or("Manager unavailable")?;
+            let current = manager.current_monitor().map_err(|e| e.to_string())?.ok_or("Manager monitor unavailable")?;
+            let current_id = crate::monitor::id(&current);
+            let other = app_for_monitors.available_monitors().map_err(|e| e.to_string())?
+                .into_iter().find(|m| m.position() != current.position() || m.size() != current.size());
+            let separate = other.is_some();
+            Ok((current_id.clone(), other.as_ref().map(crate::monitor::id).unwrap_or(current_id), separate))
+        })();
+        let _ = tx.send(result);
+    }).map_err(|e| e.to_string())?;
+    let (manager_id, preferred_id, separate) = tokio::time::timeout(Duration::from_secs(5), rx).await
+        .map_err(|_| "Monitor enumeration timed out".to_owned())?.map_err(|e| e.to_string())??;
+    // Simulate a previously saved display that is no longer connected.
+    let fallback = crate::presentation::standalone_container(app, "fixture-monitor-fallback", "Fixture", Some("missing-fixture-monitor".into()), 0, None)?;
+    let fallback_result = wait_monitor_id(app, &fallback, &manager_id).await;
+    let cleanup = fallback.destroy().map_err(|e| e.to_string());
+    fallback_result?;
+    cleanup?;
+    action(app, SetStreamMonitor { monitor: Some(preferred_id.clone()) }).await?;
     action(
         app,
         SetLayout {
@@ -670,6 +715,11 @@ async fn run(app: &AppHandle) -> Result<serde_json::Value, String> {
         v.layout_pending.is_none() && v.settings.viewer_layout == ViewerLayout::Standalone
     })
     .await?;
+    for label in &labels {
+        let parent = app.get_webview(label).ok_or("Retained viewer unavailable")?.window();
+        wait_monitor_id(app, &parent, &preferred_id).await?;
+    }
+    diagnostic("standalone-monitor", serde_json::json!({"selected_distinct_display":separate,"fallback_checked":true}));
     let returned = documents(app, &labels).await?;
     assert_retained(&before, &returned)?;
     let timed_player = state(app)
@@ -941,6 +991,67 @@ async fn run(app: &AppHandle) -> Result<serde_json::Value, String> {
         v.mode == Mode::Running && v.players.len() == count
     })
     .await?;
+    // Stop while a Grid-to-Standalone container mutation is queued. The
+    // delayed callback must not mutate or leave a standalone container behind.
+    let root = crate::e2e::root();
+    for name in ["standalone-mutation-delayed", "standalone-mutation-skipped"] {
+        let _ = std::fs::remove_file(root.join(name));
+    }
+    std::fs::write(root.join("fixture-state.json"), b"{\"delay_standalone_mutation\":true}").map_err(|e| e.to_string())?;
+    action(app, SetLayout { layout: ViewerLayout::Standalone }).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !root.join("standalone-mutation-delayed").exists() {
+        if Instant::now() > deadline { return Err("Standalone mutation barrier was not reached".into()); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait(app, "standalone mutation remains pending", |v| v.layout_pending == Some(ViewerLayout::Standalone)).await?;
+    let stop_started = Instant::now();
+    action(app, Stop).await?;
+    if stop_started.elapsed() > Duration::from_secs(2) { return Err("Standalone preparation blocked Stop acknowledgement".into()); }
+    std::fs::write(root.join("fixture-state.json"), b"{}").map_err(|e| e.to_string())?;
+    wait(app, "Stop during standalone preparation", |v| v.mode == Mode::Stopped && v.players.is_empty() && v.layout_pending.is_none()).await?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !root.join("standalone-mutation-skipped").exists() {
+        if Instant::now() > deadline { return Err("Cancelled standalone mutation was not fenced".into()); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if app.windows().keys().any(|label| label.starts_with("viewer-standalone-")) {
+        return Err("Cancelled standalone preparation left a container".into());
+    }
+    action(app, ClearError).await?;
+    action(app, Start).await?;
+    wait(app, "restart after cancelled standalone preparation", |v| v.mode == Mode::Running && v.players.len() == count).await?;
+    let monitor_marker = root.join("standalone-monitor-delayed");
+    let monitor_completed = root.join("standalone-monitor-callback-completed");
+    let monitor_release = root.join("standalone-monitor-release");
+    let _ = std::fs::remove_file(&monitor_marker);
+    let _ = std::fs::remove_file(&monitor_completed);
+    let _ = std::fs::remove_file(&monitor_release);
+    std::fs::write(root.join("fixture-state.json"), b"{\"delay_standalone_monitor\":true}").map_err(|e| e.to_string())?;
+    action(app, SetLayout { layout: ViewerLayout::Standalone }).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !monitor_marker.exists() {
+        if Instant::now() > deadline { return Err("Standalone monitor barrier was not reached".into()); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait(app, "standalone monitor observation remains pending", |v| v.layout_pending == Some(ViewerLayout::Standalone)).await?;
+    let stop_started = Instant::now();
+    action(app, Stop).await?;
+    if stop_started.elapsed() > Duration::from_secs(2) { return Err("Monitor observation blocked Stop acknowledgement".into()); }
+    std::fs::write(root.join("fixture-state.json"), b"{}").map_err(|e| e.to_string())?;
+    std::fs::write(&monitor_release, b"fixture").map_err(|e| e.to_string())?;
+    wait(app, "Stop during standalone monitor observation", |v| v.mode == Mode::Stopped && v.players.is_empty() && v.layout_pending.is_none()).await?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !monitor_completed.exists() {
+        if Instant::now() > deadline { return Err("Delayed monitor callback did not complete".into()); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if app.windows().keys().any(|label| label.starts_with("viewer-standalone-")) {
+        return Err("Cancelled monitor observation created a late container".into());
+    }
+    action(app, ClearError).await?;
+    action(app, Start).await?;
+    wait(app, "restart after cancelled monitor observation", |v| v.mode == Mode::Running && v.players.len() == count).await?;
     std::fs::write(
         crate::e2e::root().join("fixture-state.json"),
         b"{\"slow_display_observation\":true}",
@@ -1018,7 +1129,7 @@ async fn run(app: &AppHandle) -> Result<serde_json::Value, String> {
         return Err("No-fit changed capacity/preference or hid its reason".into());
     }
     Ok(
-        serde_json::json!({"two_embedded_cells_fit": demo.then_some(count==2),"other_monitor_placement_retained":other.is_some(),"reachable_placement_retained":true,"maximized_grid_retained":true,"maximized_parent_client_fits_selection":true,"transient_display_failure_retains_viewers":true,"stop_during_display_work":true,"post_stop_layout_consumed":true,"stop_during_grid_open":true,"cancelled_new_grid_retired":true,"expired_mutation_fenced":true,"retained_document":true,"retained_fixture_state":true,"grid_children":count,"standalone_restored":true,"preparation_preserves_sources":true,"partial_open_cleanup":true,"partial_move_rollback":true,"configured_limit":1000,"ipc_isolation":true,"stop_during_move":true,"repeated_requests":true,"failed_close_reserves_capacity":true,"grid_close_stops":true,"timer_continuity":true,"no_fit_stops_without_truncation":true,"bounds":bounds,"live_twitch":false}),
+        serde_json::json!({"two_embedded_cells_fit": demo.then_some(count==2),"standalone_selected_distinct_display":separate,"missing_monitor_fallback":true,"stop_during_standalone_preparation":true,"stop_during_monitor_observation":true,"other_monitor_placement_retained":other.is_some(),"reachable_placement_retained":true,"maximized_grid_retained":true,"maximized_parent_client_fits_selection":true,"transient_display_failure_retains_viewers":true,"stop_during_display_work":true,"post_stop_layout_consumed":true,"stop_during_grid_open":true,"cancelled_new_grid_retired":true,"expired_mutation_fenced":true,"retained_document":true,"retained_fixture_state":true,"grid_children":count,"standalone_restored":true,"preparation_preserves_sources":true,"partial_open_cleanup":true,"partial_move_rollback":true,"configured_limit":1000,"ipc_isolation":true,"stop_during_move":true,"repeated_requests":true,"failed_close_reserves_capacity":true,"grid_close_stops":true,"timer_continuity":true,"no_fit_stops_without_truncation":true,"bounds":bounds,"live_twitch":false}),
     )
 }
 pub fn install(app: &AppHandle) {
@@ -1027,7 +1138,7 @@ pub fn install(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = tokio::time::timeout(Duration::from_secs(90), run(&app))
+        let result = tokio::time::timeout(Duration::from_secs(110), run(&app))
             .await
             .unwrap_or_else(|_| Err("Native grid probe timed out".into()));
         let passed = result.is_ok();
