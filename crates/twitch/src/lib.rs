@@ -335,22 +335,66 @@ impl Twitch {
         Ok(())
     }
 
-    async fn followed_once(&self, session: &Session) -> Result<Followed, ApiError> {
+    /// One read-only page. Credentials are copied out so the session lock is
+    /// never held across this request.
+    async fn followed_page(&self, client_id: &str, access: &str, user_id: &str, cursor: Option<&str>) -> Result<FollowedPage, ApiError> {
+        let mut query = vec![("user_id", user_id), ("first", "100")];
+        if let Some(value) = cursor { query.push(("after", value)); }
+        let response = self.http.get(format!("{}/channels/followed", self.helix)).query(&query)
+            .header("Client-Id", client_id).bearer_auth(access)
+            .send().await.map_err(|_| ApiError::new("Network request failed while importing followed channels. Your channel list was not changed."))?;
+        let status = response.status();
+        if !status.is_success() && status != StatusCode::UNAUTHORIZED && status != StatusCode::TOO_MANY_REQUESTS {
+            return Err(ApiError::new(format!("Twitch returned HTTP {} while importing followed channels. Your channel list was not changed.", status.as_u16())));
+        }
+        checked(response)?.json().await
+            .map_err(|_| ApiError::new("Invalid followed-channels response from Twitch. Your channel list was not changed."))
+    }
+
+    pub async fn followed_channels(&self, session: &tokio::sync::Mutex<Session>, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<Followed, ApiError> {
+        self.followed_channels_with_store(session, &MemoryOnly, cancelled).await
+    }
+
+    /// Lists every channel the connected account follows. All-or-nothing: any
+    /// failed page discards the import. The session lock is held only for token
+    /// upkeep and refresh, never across a read-only page, so live-status polling
+    /// is not starved. `cancelled` is checked before every page. Never abort or
+    /// time out this future: a refresh consumes the single-use refresh token
+    /// before its replacement is stored.
+    pub async fn followed_channels_with_store(&self, session: &tokio::sync::Mutex<Session>, store: &dyn SessionStore,
+        cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<Followed, ApiError> {
+        {
+            let mut guard = session.lock().await;
+            self.ready(&mut guard, store).await?;
+            if !guard.can_read_follows() { return Err(missing_follows_scope()); }
+        }
         let mut logins = Vec::new();
         let mut cursor: Option<String> = None;
         let mut cursors = HashSet::new();
-        for _ in 0..FOLLOW_PAGE_LIMIT {
-            let mut query = vec![("user_id", session.user_id.clone()), ("first", "100".to_owned())];
-            if let Some(value) = &cursor { query.push(("after", value.clone())); }
-            let response = self.http.get(format!("{}/channels/followed", self.helix)).query(&query)
-                .header("Client-Id", &session.client_id).bearer_auth(&session.access)
-                .send().await.map_err(|_| ApiError::new("Network request failed while importing followed channels. Your channel list was not changed."))?;
-            let status = response.status();
-            if !status.is_success() && status != StatusCode::UNAUTHORIZED && status != StatusCode::TOO_MANY_REQUESTS {
-                return Err(ApiError::new(format!("Twitch returned HTTP {} while importing followed channels. Your channel list was not changed.", status.as_u16())));
-            }
-            let page: FollowedPage = checked(response)?.json().await
-                .map_err(|_| ApiError::new("Invalid followed-channels response from Twitch. Your channel list was not changed."))?;
+        let mut refreshed = false;
+        let mut pages = 0;
+        while pages < FOLLOW_PAGE_LIMIT {
+            if cancelled() { return Err(ApiError::new("Followed-channel import was cancelled.")); }
+            let (client_id, access, user_id) = {
+                let guard = session.lock().await;
+                (guard.client_id.clone(), guard.access.clone(), guard.user_id.clone())
+            };
+            let page = match self.followed_page(&client_id, &access, &user_id, cursor.as_deref()).await {
+                Err(error) if error.invalid_access && !refreshed => {
+                    refreshed = true;
+                    let mut guard = session.lock().await;
+                    // Polling may already have rotated the token while unlocked.
+                    if guard.access == access { self.refresh(&mut guard, store).await?; }
+                    self.ready(&mut guard, store).await?;
+                    if !guard.can_read_follows() { return Err(missing_follows_scope()); }
+                    continue;
+                }
+                // The validated token has the scope, so this is retryable, not a missing grant.
+                Err(error) if error.invalid_access => return Err(ApiError::new(
+                    "Twitch rejected the followed-channels request. Try importing again. Your channel list was not changed.")),
+                result => result?,
+            };
+            pages += 1;
             logins.extend(page.data.into_iter().map(|channel| channel.broadcaster_login.to_ascii_lowercase()));
             match page.pagination.cursor.filter(|s| !s.is_empty()) {
                 Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
@@ -359,30 +403,6 @@ impl Twitch {
             }
         }
         Ok(Followed { logins, truncated: true })
-    }
-
-    pub async fn followed_channels(&self, session: &mut Session) -> Result<Followed, ApiError> {
-        self.followed_channels_with_store(session, &MemoryOnly).await
-    }
-
-    /// Lists every channel the connected account follows. All-or-nothing: any
-    /// failed page discards the import. The caller must serialize this with
-    /// polling and must NEVER cancel or time out this future: a refresh consumes
-    /// the single-use refresh token before its replacement is stored. The
-    /// session stays locked for every page; polling waits for the import.
-    pub async fn followed_channels_with_store(&self, session: &mut Session, store: &dyn SessionStore) -> Result<Followed, ApiError> {
-        self.ready(session, store).await?;
-        if !session.can_read_follows() { return Err(missing_follows_scope()); }
-        match self.followed_once(session).await {
-            Err(error) if error.invalid_access => {
-                self.refresh(session, store).await?;
-                if !session.can_read_follows() { return Err(missing_follows_scope()); }
-                // A persistent 401 after a fresh token means Twitch refuses this scope.
-                self.followed_once(session).await
-                    .map_err(|error| if error.invalid_access { missing_follows_scope() } else { error })
-            }
-            result => result,
-        }
     }
 }
 
@@ -571,11 +591,11 @@ mod persistence_tests {
     #[tokio::test]
     async fn restored_session_without_follows_scope_connects_but_cannot_import() {
         let (twitch, thread, requests) = recording_server(vec![(200, VALID.into())]);
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        assert!(!session.can_read_follows());
-        let error = twitch.followed_channels(&mut session).await.err().unwrap();
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        assert!(!session.lock().await.can_read_follows());
+        let error = twitch.followed_channels(&session, &|| false).await.err().unwrap();
         assert!(error.follows_scope_missing() && error.message.contains("Reconnect Twitch") && !error.reconnect);
-        assert_eq!(session.login, "tester");
+        assert_eq!(session.lock().await.login, "tester");
         thread.join().unwrap();
         // Validation only: no Helix request is made without the scope.
         let requests = requests.lock().unwrap();
@@ -586,8 +606,12 @@ mod persistence_tests {
     async fn imports_every_page_in_twitch_order() {
         let (twitch, thread, requests) = recording_server(vec![(200, VALID_FOLLOWS.into()),
             (200, followed_page(&["Newest", "second"], Some("c1"))), (200, followed_page(&["oldest"], None))]);
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        let followed = twitch.followed_channels(&mut session).await.unwrap();
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        // The session lock is free at every page boundary, so polling is never starved.
+        let unlocked = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || { if session.try_lock().is_ok() { unlocked.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } false };
+        let followed = twitch.followed_channels(&session, &probe).await.unwrap();
+        assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(followed.logins, ["newest", "second", "oldest"]);
         assert!(!followed.truncated);
         thread.join().unwrap();
@@ -599,13 +623,13 @@ mod persistence_tests {
     async fn repeated_cursor_or_failed_page_discards_the_whole_import() {
         let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (200, r#"{"data":[{"broadcaster_login":"a"}],"pagination":{"cursor":"same"}}"#),
             (200, r#"{"data":[{"broadcaster_login":"b"}],"pagination":{"cursor":"same"}}"#)]);
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        let error = twitch.followed_channels(&mut session).await.err().unwrap();
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        let error = twitch.followed_channels(&session, &|| false).await.err().unwrap();
         assert!(error.message.contains("not changed") && !error.reconnect);
         thread.join().unwrap();
         let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (200, r#"{"data":[{"broadcaster_login":"a"}],"pagination":{"cursor":"c1"}}"#), (500, "{}")]);
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        let error = twitch.followed_channels(&mut session).await.err().unwrap();
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        let error = twitch.followed_channels(&session, &|| false).await.err().unwrap();
         assert!(error.message.contains("HTTP 500") && error.message.contains("not changed"));
         thread.join().unwrap();
     }
@@ -614,19 +638,35 @@ mod persistence_tests {
         let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (401, "{}"), (200, ROTATED), (200, VALID_FOLLOWS),
             (200, r#"{"data":[{"broadcaster_login":"alpha"}],"pagination":{}}"#)]);
         let store = FakeStore::default();
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        let followed = twitch.followed_channels_with_store(&mut session, &store).await.unwrap();
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        let followed = twitch.followed_channels_with_store(&session, &store, &|| false).await.unwrap();
         assert_eq!(followed.logins, ["alpha"]);
         assert_eq!(StoredSession::decode(&store.values.lock().unwrap()[0]).unwrap().refresh, "new-refresh");
         thread.join().unwrap();
     }
     #[tokio::test]
-    async fn persistent_unauthorized_after_refresh_asks_for_reconnect_without_disconnecting() {
+    async fn persistent_unauthorized_with_validated_scope_is_retryable_not_a_missing_grant() {
         let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (401, "{}"), (200, ROTATED), (200, VALID_FOLLOWS), (401, "{}")]);
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        let error = twitch.followed_channels_with_store(&mut session, &FakeStore::default()).await.err().unwrap();
-        assert!(error.follows_scope_missing() && error.message.contains("Reconnect Twitch") && !error.reconnect);
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        let error = twitch.followed_channels_with_store(&session, &FakeStore::default(), &|| false).await.err().unwrap();
+        assert!(!error.follows_scope_missing() && error.message.contains("Try importing again") && !error.reconnect);
         thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn refresh_that_loses_the_scope_asks_for_reconnect() {
+        let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (401, "{}"), (200, ROTATED), (200, VALID)]);
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        let error = twitch.followed_channels_with_store(&session, &FakeStore::default(), &|| false).await.err().unwrap();
+        assert!(error.follows_scope_missing() && !error.reconnect);
+        thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn cancellation_stops_before_any_followed_page_is_requested() {
+        let (twitch, thread, requests) = recording_server(vec![(200, VALID_FOLLOWS.into())]);
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        assert!(twitch.followed_channels(&session, &|| true).await.is_err());
+        thread.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
     #[tokio::test]
     async fn very_long_follow_lists_are_truncated_at_the_page_limit() {
@@ -635,8 +675,8 @@ mod persistence_tests {
             replies.push((200, followed_page(&[&format!("c{page}")], Some(&format!("cursor{page}")))));
         }
         let (twitch, thread, _) = recording_server(replies);
-        let mut session = Session::from_stored("app", saved()).unwrap();
-        let followed = twitch.followed_channels(&mut session).await.unwrap();
+        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
+        let followed = twitch.followed_channels(&session, &|| false).await.unwrap();
         assert!(followed.truncated);
         assert_eq!(followed.logins.len(), FOLLOW_PAGE_LIMIT);
         thread.join().unwrap();

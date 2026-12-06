@@ -257,6 +257,7 @@ pub struct Controller {
     user_code: Option<String>, auth_url: Option<String>, auth_window_epoch: Option<u64>, auth_return_epoch: Option<u64>,
     polling: Option<u64>, poll_id: u64, next_poll: Instant, not_before: Instant,
     importing: Option<u64>, import_id: u64, follows_scope: Option<bool>,
+    import_cancel: Arc<std::sync::atomic::AtomicBool>,
     last_check: Option<Instant>, backoff: u64, error: Option<String>,
     events: VecDeque<String>, started: Instant,
     retire_retry: HashMap<String, Instant>,
@@ -283,6 +284,7 @@ impl Controller {
             auth_pending: false, user_code: None, auth_url: None, auth_window_epoch: None, auth_return_epoch: None, polling: None,
             poll_id: 0, next_poll: Instant::now(), not_before: Instant::now(),
             importing: None, import_id: 0, follows_scope: None,
+            import_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_check: None, backoff: 30, error: None,
             retire_retry: HashMap::new(),
             grid: None,
@@ -368,8 +370,9 @@ impl Controller {
             else { self.credential_store.begin_epoch(self.auth_epoch).map(|_| ()) };
         self.auth_recovery = None;
         self.polling = None;
-        // Any in-flight import keeps running to completion (it may be rotating a
-        // refresh token) but its epoch is now stale and its result is ignored.
+        // An in-flight import stops before its next page; a refresh already in
+        // progress still completes. Its epoch is stale and its result is ignored.
+        self.import_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         self.importing = None; self.follows_scope = None;
         if let Some(task) = self.auth_task.take() { task.abort(); }
         self.auth_pending = false; self.credentials = None; self.connected_as = None;
@@ -471,6 +474,7 @@ impl Controller {
             Action::SetDemo { demo } => {
                 // Idempotent updates must not restart recovery while a token is rotating.
                 if demo == self.settings.demo { return Ok(()); }
+                if self.importing.is_some() { return Err("Wait for the followed-channel import to finish before changing data sources.".into()); }
                 if self.mode != Mode::Stopped || !self.players.is_empty() {
                     return Err("Stop and wait for all players to close before changing data sources.".into(),
                     );
@@ -538,6 +542,7 @@ impl Controller {
                     }
                     return Ok(());
                 }
+                if self.importing.is_some() { return Err("Wait for the followed-channel import to finish before reconnecting.".into()); }
                 self.disconnected(false)?; self.auth_pending = true; self.error = None;
                 let epoch = self.auth_epoch; let tx = self.tx.clone(); let twitch = self.twitch.clone();
                 self.auth_task = Some(tokio::spawn(async move {
@@ -1229,16 +1234,17 @@ impl Controller {
         let epoch = self.auth_epoch;
         let scope = self.credential_store.begin_epoch(epoch)?;
         self.import_id += 1; let id = self.import_id; self.importing = Some(id);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.import_cancel = cancel.clone();
         let tx = self.tx.clone(); let twitch = self.twitch.clone();
         // Deliberately detached and never aborted or timed out: a refresh inside
         // consumes the single-use refresh token before its replacement is saved.
-        // The epoch-scoped store rejects writes after Disconnect/Reconnect.
+        // Disconnect only requests a stop between pages. Data-source changes and
+        // Reconnect are refused while this runs so a rotation is never orphaned.
         tokio::spawn(async move {
-            let result = {
-                let mut session = credentials.lock().await;
-                if cfg!(windows) { twitch.followed_channels_with_store(&mut session, &scope).await }
-                else { twitch.followed_channels(&mut session).await }
-            };
+            let cancelled = move || cancel.load(std::sync::atomic::Ordering::SeqCst);
+            let result = if cfg!(windows) { twitch.followed_channels_with_store(&credentials, &scope, &cancelled).await }
+                else { twitch.followed_channels(&credentials, &cancelled).await };
             let _ = tx.send(Message::FollowsImported { id, epoch, result }).await;
         });
         self.log("Importing followed channels from Twitch…");
@@ -1507,6 +1513,8 @@ impl Controller {
                             match result {
                                 Ok(online) => {
                                     self.backoff = 30;
+                                    // Polling revalidates hourly; publish any scope change it saw.
+                                    self.follows_scope = Self::session_follows_scope(self.credentials.as_ref()).or(self.follows_scope);
                                     if generation == self.generation {
                                         self.next_poll = Instant::now() + if monitored {
                                             monitored_poll_interval(self.settings.rescan_minutes)
