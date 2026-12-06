@@ -1291,8 +1291,12 @@ impl Controller {
     /// Explicit Disconnect remains available and intentionally forgets it.
     fn ensure_session_settled(&self, action: &str) -> Result<(), String> {
         if self.importing.is_some() { return Err(format!("Wait for the followed-channel import to finish before {action}.")); }
-        let unsettled = self.credentials.as_ref()
-            .is_some_and(|credentials| credentials.try_lock().map_or(true, |session| session.persist_pending()));
+        let busy_or_unsaved = |credentials: &Credentials| credentials.try_lock().map_or(true, |session| session.persist_pending());
+        // A spawned poll may not hold the session lock yet but can still refresh.
+        let unsettled = self.polling.is_some()
+            || self.credentials.as_ref().is_some_and(busy_or_unsaved)
+            || self.auth_recovery.as_ref().is_some_and(|recovery| recovery.inflight
+                || recovery.credentials.as_ref().is_some_and(busy_or_unsaved));
         if unsettled { return Err(format!("Twitch authorization is still being checked or saved. Try again shortly before {action}, or Disconnect.")); }
         Ok(())
     }

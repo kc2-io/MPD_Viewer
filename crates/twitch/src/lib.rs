@@ -379,6 +379,8 @@ impl Twitch {
                 let mut guard = session.lock().await;
                 if cancelled() { return Err(cancelled_error()); }
                 self.ready(&mut guard, store).await?;
+                // Disconnect may have arrived during upkeep; never fetch after it.
+                if cancelled() { return Err(cancelled_error()); }
                 if !guard.can_read_follows() { return Err(missing_follows_scope()); }
                 (guard.client_id.clone(), guard.access.clone(), guard.user_id.clone())
             };
