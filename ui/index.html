@@ -61,8 +61,10 @@
       </section>
       <section class="panel auth-panel" id="auth-panel">
         <div class="section-header"><h2>Twitch account</h2><span id="auth-status" class="dot-label">Not connected</span></div>
-        <p class="hint">Connect to sign in with Twitch and authorize live-status monitoring in one window. Channel pages reuse this managed browser profile. Available on Windows.</p>
+        <p class="hint">Connect to sign in with Twitch and authorize live-status monitoring and read-only access to the channels you follow, in one window. Channel pages reuse this managed browser profile. Available on Windows.</p>
         <div class="button-row"><button id="connect" type="button" class="primary">Connect Twitch</button><button id="disconnect" type="button">Disconnect</button></div>
+        <div class="button-row"><button id="import-follows" type="button" disabled>Import followed channels</button></div>
+        <p id="import-follows-hint" class="hint">Adds channels you follow on Twitch to the end of your channel list. Existing channels keep their rank; channels you removed are added again.</p>
         <div id="device-auth" class="device-auth" hidden><span>Finish connecting in the Twitch window. If Twitch asks for a code:</span><strong id="device-code"></strong></div>
         <p class="hint">The connection window closes after authorization completes. Use Retry on an existing viewer if it still appears signed out. Verify your account inside Twitch.</p>
         <p class="hint">Windows securely remembers monitoring authorization between launches. Other platforms currently connect for this session only. Disconnect removes saved monitoring authorization; your Twitch website sign-in is separate.</p>

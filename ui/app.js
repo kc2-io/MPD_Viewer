@@ -258,6 +258,12 @@ function render(s) {
   $('connect').textContent=s.auth_pending?(s.user_code?'Continue in Twitch':'Connecting Twitch…'):s.connected_as?'Reconnect Twitch':'Connect Twitch';
   $('disconnect').disabled=s.settings.demo&&!s.connected_as&&!s.auth_pending;
   $('disconnect').textContent=s.auth_pending?'Cancel':'Disconnect';
+  const canImport=!s.settings.demo&&Boolean(s.connected_as)&&!s.auth_pending;
+  $('import-follows').disabled=!canImport||s.importing_follows||s.can_import_follows===false;
+  $('import-follows').textContent=s.importing_follows?'Importing…':'Import followed channels';
+  $('import-follows-hint').textContent=canImport&&s.can_import_follows===false
+    ? 'Reconnect Twitch to allow MPD Viewer to read the channels you follow, then import.'
+    : 'Adds channels you follow on Twitch to the end of your channel list. Existing channels keep their rank; channels you removed are added again.';
   $('device-auth').hidden=!s.user_code; $('device-code').textContent=s.user_code??'';
   $('empty-players').hidden=s.players.length>0;
   $('viewer-backend').textContent=s.viewer?.backend??'unknown';
@@ -316,6 +322,7 @@ $('window-muted').addEventListener('change',async()=>{
 });
 $('connect').addEventListener('click',()=>act({type:'connect'}));
 $('disconnect').addEventListener('click',()=>act({type:'disconnect'}));
+$('import-follows').addEventListener('click',()=>act({type:'import_follows'}));
 $('dismiss-error').addEventListener('click',()=>{localError=null;$('error').hidden=true;act({type:'clear_error'});});
 if(!native())showError('Browser-only view: launch with cargo run -p mpd-tabber --features custom-protocol to use the Rust application.');
 refresh();setInterval(refresh,750);

@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 const OAUTH: &str = "https://id.twitch.tv/oauth2";
 const HELIX: &str = "https://api.twitch.tv/helix";
+/// Read-only access to the list of channels the account follows (Get Followed Channels).
+pub const FOLLOWS_SCOPE: &str = "user:read:follows";
+/// 30 pages of 100 exceeds the 2000-favorite bound; longer lists are truncated, not failed.
+const FOLLOW_PAGE_LIMIT: usize = 30;
 
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -13,11 +17,14 @@ pub struct ApiError {
     pub retry_after: Duration,
     pub reconnect: bool,
     invalid_access: bool,
+    follows_scope_missing: bool,
 }
 impl ApiError {
     fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry_after: Duration::from_secs(30), reconnect: false, invalid_access: false }
+        Self { message: message.into(), retry_after: Duration::from_secs(30), reconnect: false, invalid_access: false, follows_scope_missing: false }
     }
+    /// The token lacks the follows scope; only a new authorization can grant it.
+    pub fn follows_scope_missing(&self) -> bool { self.follows_scope_missing }
     fn network(_: reqwest::Error) -> Self { Self::new("Network request failed; existing players are retained.") }
 }
 impl std::fmt::Display for ApiError {
@@ -45,6 +52,8 @@ pub struct Session {
     validated: Instant,
     pub login: String,
     user_id: String,
+    /// Granted scopes from the latest validation; never persisted.
+    scopes: Vec<String>,
     persist_pending: bool,
     validation_pending: bool,
 }
@@ -85,15 +94,19 @@ impl Session {
     pub fn from_stored(client_id: &str, stored: StoredSession) -> Result<Self, ApiError> {
         if stored.client_id != client_id {
             return Err(ApiError { message: "Saved Twitch authorization belongs to a different app. Reconnect Twitch.".into(),
-                retry_after: Duration::from_secs(60), reconnect: true, invalid_access: false });
+                retry_after: Duration::from_secs(60), reconnect: true, invalid_access: false, follows_scope_missing: false });
         }
         Ok(Self { client_id: stored.client_id, access: stored.access, refresh: stored.refresh,
-            user_id: stored.user_id, login: String::new(), expires: Instant::now(),
+            user_id: stored.user_id, login: String::new(), scopes: vec![], expires: Instant::now(),
             validated: Instant::now(), persist_pending: false, validation_pending: true })
     }
     pub fn stored(&self) -> StoredSession {
         StoredSession { version: 1, client_id: self.client_id.clone(), access: self.access.clone(),
             refresh: self.refresh.clone(), user_id: self.user_id.clone() }
+    }
+    /// True only after a successful validation reported the follows scope.
+    pub fn can_read_follows(&self) -> bool {
+        !self.validation_pending && self.scopes.iter().any(|scope| scope == FOLLOWS_SCOPE)
     }
     fn persist(&mut self, store: &dyn SessionStore) -> Result<(), ApiError> {
         // Keep pending on failure; never lose the newly rotated refresh token in memory.
@@ -107,7 +120,9 @@ impl Session {
 #[derive(Deserialize)]
 struct TokenReply { access_token: String, refresh_token: String, expires_in: u64 }
 #[derive(Deserialize)]
-struct Validated { client_id: String, #[serde(default)] login: String, #[serde(default)] user_id: String, expires_in: u64 }
+struct Validated { client_id: String, #[serde(default)] login: String, #[serde(default)] user_id: String, expires_in: u64,
+    // Absent, null, or empty all mean no scopes; parsing must never break restoration.
+    #[serde(default)] scopes: Option<Vec<String>> }
 #[derive(Deserialize)]
 pub struct Stream {
     pub id: String,
@@ -120,13 +135,25 @@ pub struct Stream {
 struct Pagination { cursor: Option<String> }
 #[derive(Deserialize)]
 struct Page { data: Vec<Stream>, #[serde(default)] pagination: Pagination }
+#[derive(Deserialize)]
+struct FollowedChannel { broadcaster_login: String }
+#[derive(Deserialize)]
+struct FollowedPage { data: Vec<FollowedChannel>, #[serde(default)] pagination: Pagination }
+
+/// Followed channel logins in Twitch order (most recently followed first).
+pub struct Followed { pub logins: Vec<String>, pub truncated: bool }
+
+fn missing_follows_scope() -> ApiError {
+    ApiError { follows_scope_missing: true,
+        ..ApiError::new("Reconnect Twitch to allow MPD Viewer to read the channels you follow. Your channel list was not changed.") }
+}
 
 fn checked(response: Response) -> Result<Response, ApiError> {
     if response.status().is_success() { return Ok(response); }
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED {
         return Err(ApiError { message: "Twitch authorization is no longer valid. Reconnect Twitch.".into(),
-            retry_after: Duration::from_secs(60), reconnect: true, invalid_access: true });
+            retry_after: Duration::from_secs(60), reconnect: true, invalid_access: true, follows_scope_missing: false });
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -135,7 +162,7 @@ fn checked(response: Response) -> Result<Response, ApiError> {
         let retry = response.headers().get("Retry-After").and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         return Err(ApiError { message: "Twitch rate limit reached; waiting before retry.".into(),
-            retry_after: Duration::from_secs(reset.into_iter().chain(retry).max().unwrap_or(60).max(1)), reconnect: false, invalid_access: false });
+            retry_after: Duration::from_secs(reset.into_iter().chain(retry).max().unwrap_or(60).max(1)), reconnect: false, invalid_access: false, follows_scope_missing: false });
     }
     Err(ApiError::new(format!("Twitch returned HTTP {}. No channels were marked offline.", status.as_u16())))
 }
@@ -158,7 +185,7 @@ impl Twitch {
 
     pub async fn device_code(&self, client_id: &str) -> Result<DeviceCode, ApiError> {
         let response = self.http.post(format!("{}/device", self.oauth))
-            .form(&[("client_id", client_id), ("scopes", "")])
+            .form(&[("client_id", client_id), ("scopes", FOLLOWS_SCOPE)])
             .send().await.map_err(ApiError::network)?;
         checked(response)?.json().await.map_err(|_| ApiError::new("Invalid device-code response from Twitch."))
     }
@@ -171,13 +198,13 @@ impl Twitch {
             if Instant::now() >= deadline { return Err(ApiError::new("Authorization code expired. Connect again.")); }
             let response = self.http.post(format!("{}/token", self.oauth))
                 .form(&[("client_id", client_id), ("device_code", code.device_code.as_str()),
-                    ("scopes", ""), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")])
+                    ("scopes", FOLLOWS_SCOPE), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")])
                 .send().await.map_err(ApiError::network)?;
             if response.status().is_success() {
                 let reply: TokenReply = response.json().await.map_err(|_| ApiError::new("Invalid token response."))?;
                 let mut session = Session { client_id: client_id.into(), access: reply.access_token,
                     refresh: reply.refresh_token, expires: Instant::now() + Duration::from_secs(reply.expires_in),
-                    validated: Instant::now(), login: String::new(), user_id: String::new(), persist_pending: false, validation_pending: true };
+                    validated: Instant::now(), login: String::new(), user_id: String::new(), scopes: vec![], persist_pending: false, validation_pending: true };
                 self.validate(&mut session).await?;
                 return Ok(session);
             }
@@ -203,10 +230,11 @@ impl Twitch {
         if value.client_id != session.client_id || value.user_id.is_empty() || value.login.is_empty()
             || (!session.user_id.is_empty() && value.user_id != session.user_id) {
             return Err(ApiError { message: "Saved Twitch authorization does not match this app or account. Reconnect Twitch.".into(),
-                retry_after: Duration::from_secs(60), reconnect: true, invalid_access: false });
+                retry_after: Duration::from_secs(60), reconnect: true, invalid_access: false, follows_scope_missing: false });
         }
         session.user_id = value.user_id;
         session.login = value.login;
+        session.scopes = value.scopes.unwrap_or_default();
         session.expires = Instant::now() + Duration::from_secs(value.expires_in);
         session.validated = Instant::now();
         session.validation_pending = false;
@@ -220,7 +248,7 @@ impl Twitch {
             .send().await.map_err(ApiError::network)?;
         if response.status() == StatusCode::BAD_REQUEST || response.status() == StatusCode::UNAUTHORIZED {
             return Err(ApiError { message: "Refresh token expired or was revoked. Reconnect Twitch.".into(),
-                retry_after: Duration::from_secs(60), reconnect: true, invalid_access: false });
+                retry_after: Duration::from_secs(60), reconnect: true, invalid_access: false, follows_scope_missing: false });
         }
         let reply: TokenReply = checked(response)?.json().await.map_err(|_| ApiError::new("Invalid refresh response. Reconnect Twitch."))?;
         // Replace the single-use refresh token before making any further request.
@@ -281,6 +309,18 @@ impl Twitch {
     }
 
     pub async fn poll_with_store(&self, session: &mut Session, logins: &[String], store: &dyn SessionStore) -> Result<HashMap<String, Stream>, ApiError> {
+        self.ready(session, store).await?;
+        match self.streams_once(session, logins).await {
+            Err(error) if error.invalid_access => {
+                self.refresh(session, store).await?;
+                self.streams_once(session, logins).await
+            }
+            result => result,
+        }
+    }
+
+    /// Shared token upkeep before any Helix request.
+    async fn ready(&self, session: &mut Session, store: &dyn SessionStore) -> Result<(), ApiError> {
         if session.persist_pending { session.persist(store)?; }
         if session.validation_pending {
             self.restore_session(session, store).await?;
@@ -292,10 +332,54 @@ impl Twitch {
                 if error.invalid_access { self.refresh(session, store).await?; } else { return Err(error); }
             }
         }
-        match self.streams_once(session, logins).await {
+        Ok(())
+    }
+
+    async fn followed_once(&self, session: &Session) -> Result<Followed, ApiError> {
+        let mut logins = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
+        for _ in 0..FOLLOW_PAGE_LIMIT {
+            let mut query = vec![("user_id", session.user_id.clone()), ("first", "100".to_owned())];
+            if let Some(value) = &cursor { query.push(("after", value.clone())); }
+            let response = self.http.get(format!("{}/channels/followed", self.helix)).query(&query)
+                .header("Client-Id", &session.client_id).bearer_auth(&session.access)
+                .send().await.map_err(|_| ApiError::new("Network request failed while importing followed channels. Your channel list was not changed."))?;
+            let status = response.status();
+            if !status.is_success() && status != StatusCode::UNAUTHORIZED && status != StatusCode::TOO_MANY_REQUESTS {
+                return Err(ApiError::new(format!("Twitch returned HTTP {} while importing followed channels. Your channel list was not changed.", status.as_u16())));
+            }
+            let page: FollowedPage = checked(response)?.json().await
+                .map_err(|_| ApiError::new("Invalid followed-channels response from Twitch. Your channel list was not changed."))?;
+            logins.extend(page.data.into_iter().map(|channel| channel.broadcaster_login.to_ascii_lowercase()));
+            match page.pagination.cursor.filter(|s| !s.is_empty()) {
+                Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
+                Some(_) => return Err(ApiError::new("Twitch repeated a pagination cursor; import discarded. Your channel list was not changed.")),
+                None => return Ok(Followed { logins, truncated: false }),
+            }
+        }
+        Ok(Followed { logins, truncated: true })
+    }
+
+    pub async fn followed_channels(&self, session: &mut Session) -> Result<Followed, ApiError> {
+        self.followed_channels_with_store(session, &MemoryOnly).await
+    }
+
+    /// Lists every channel the connected account follows. All-or-nothing: any
+    /// failed page discards the import. The caller must serialize this with
+    /// polling and must NEVER cancel or time out this future: a refresh consumes
+    /// the single-use refresh token before its replacement is stored. The
+    /// session stays locked for every page; polling waits for the import.
+    pub async fn followed_channels_with_store(&self, session: &mut Session, store: &dyn SessionStore) -> Result<Followed, ApiError> {
+        self.ready(session, store).await?;
+        if !session.can_read_follows() { return Err(missing_follows_scope()); }
+        match self.followed_once(session).await {
             Err(error) if error.invalid_access => {
                 self.refresh(session, store).await?;
-                self.streams_once(session, logins).await
+                if !session.can_read_follows() { return Err(missing_follows_scope()); }
+                // A persistent 401 after a fresh token means Twitch refuses this scope.
+                self.followed_once(session).await
+                    .map_err(|error| if error.invalid_access { missing_follows_scope() } else { error })
             }
             result => result,
         }
@@ -345,6 +429,13 @@ mod persistence_tests {
     }
     // Loopback HTTP fixture only; production endpoints remain fixed HTTPS and nonredirecting.
     fn server(replies: Vec<(u16, &'static str)>) -> (Twitch, std::thread::JoinHandle<()>) {
+        let (twitch, thread, _) = recording_server(replies.into_iter().map(|(status, body)| (status, body.to_owned())).collect());
+        (twitch, thread)
+    }
+    /// Also records each request line ("GET /path?query HTTP/1.1") in order.
+    fn recording_server(replies: Vec<(u16, String)>) -> (Twitch, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -372,12 +463,14 @@ mod persistence_tests {
                         if request.len() >= end + 4 + length { break; }
                     }
                 }
+                log.lock().unwrap().push(String::from_utf8_lossy(&request).lines().next().unwrap_or("").to_owned());
                 write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
         let mut twitch = Twitch::new().unwrap();
         twitch.oauth = format!("http://{address}");
-        (twitch, thread)
+        twitch.helix = format!("http://{address}");
+        (twitch, thread, requests)
     }
     const VALID: &str = r#"{"client_id":"app","login":"tester","user_id":"123","expires_in":3600}"#;
     const ROTATED: &str = r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#;
@@ -458,5 +551,94 @@ mod persistence_tests {
             assert!(store.values.lock().unwrap().is_empty());
             thread.join().unwrap();
         }
+    }
+
+    const VALID_FOLLOWS: &str = r#"{"client_id":"app","login":"tester","user_id":"123","expires_in":3600,"scopes":["user:read:follows"]}"#;
+    fn followed_page(logins: &[&str], cursor: Option<&str>) -> String {
+        let data: Vec<_> = logins.iter().map(|login| serde_json::json!({
+            "broadcaster_id":"1","broadcaster_login":login,"broadcaster_name":login,"followed_at":"2026-01-01T00:00:00Z"})).collect();
+        let pagination = cursor.map_or(serde_json::json!({}), |c| serde_json::json!({"cursor":c}));
+        serde_json::json!({"data":data,"pagination":pagination,"total":data.len()}).to_string()
+    }
+    #[test]
+    fn validation_scopes_missing_null_or_empty_never_break_parsing() {
+        for body in [VALID, r#"{"client_id":"app","login":"t","user_id":"1","expires_in":1,"scopes":null}"#,
+            r#"{"client_id":"app","login":"t","user_id":"1","expires_in":1,"scopes":[]}"#] {
+            let value: Validated = serde_json::from_str(body).unwrap();
+            assert!(value.scopes.unwrap_or_default().is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn restored_session_without_follows_scope_connects_but_cannot_import() {
+        let (twitch, thread, requests) = recording_server(vec![(200, VALID.into())]);
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        assert!(!session.can_read_follows());
+        let error = twitch.followed_channels(&mut session).await.err().unwrap();
+        assert!(error.follows_scope_missing() && error.message.contains("Reconnect Twitch") && !error.reconnect);
+        assert_eq!(session.login, "tester");
+        thread.join().unwrap();
+        // Validation only: no Helix request is made without the scope.
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /validate"));
+    }
+    #[tokio::test]
+    async fn imports_every_page_in_twitch_order() {
+        let (twitch, thread, requests) = recording_server(vec![(200, VALID_FOLLOWS.into()),
+            (200, followed_page(&["Newest", "second"], Some("c1"))), (200, followed_page(&["oldest"], None))]);
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        let followed = twitch.followed_channels(&mut session).await.unwrap();
+        assert_eq!(followed.logins, ["newest", "second", "oldest"]);
+        assert!(!followed.truncated);
+        thread.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[1].starts_with("GET /channels/followed?user_id=123&first=100 "));
+        assert!(requests[2].starts_with("GET /channels/followed?user_id=123&first=100&after=c1 "));
+    }
+    #[tokio::test]
+    async fn repeated_cursor_or_failed_page_discards_the_whole_import() {
+        let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (200, r#"{"data":[{"broadcaster_login":"a"}],"pagination":{"cursor":"same"}}"#),
+            (200, r#"{"data":[{"broadcaster_login":"b"}],"pagination":{"cursor":"same"}}"#)]);
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        let error = twitch.followed_channels(&mut session).await.err().unwrap();
+        assert!(error.message.contains("not changed") && !error.reconnect);
+        thread.join().unwrap();
+        let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (200, r#"{"data":[{"broadcaster_login":"a"}],"pagination":{"cursor":"c1"}}"#), (500, "{}")]);
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        let error = twitch.followed_channels(&mut session).await.err().unwrap();
+        assert!(error.message.contains("HTTP 500") && error.message.contains("not changed"));
+        thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn expired_access_refreshes_saves_and_retries_once() {
+        let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (401, "{}"), (200, ROTATED), (200, VALID_FOLLOWS),
+            (200, r#"{"data":[{"broadcaster_login":"alpha"}],"pagination":{}}"#)]);
+        let store = FakeStore::default();
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        let followed = twitch.followed_channels_with_store(&mut session, &store).await.unwrap();
+        assert_eq!(followed.logins, ["alpha"]);
+        assert_eq!(StoredSession::decode(&store.values.lock().unwrap()[0]).unwrap().refresh, "new-refresh");
+        thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn persistent_unauthorized_after_refresh_asks_for_reconnect_without_disconnecting() {
+        let (twitch, thread) = server(vec![(200, VALID_FOLLOWS), (401, "{}"), (200, ROTATED), (200, VALID_FOLLOWS), (401, "{}")]);
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        let error = twitch.followed_channels_with_store(&mut session, &FakeStore::default()).await.err().unwrap();
+        assert!(error.follows_scope_missing() && error.message.contains("Reconnect Twitch") && !error.reconnect);
+        thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn very_long_follow_lists_are_truncated_at_the_page_limit() {
+        let mut replies = vec![(200, VALID_FOLLOWS.to_owned())];
+        for page in 0..FOLLOW_PAGE_LIMIT {
+            replies.push((200, followed_page(&[&format!("c{page}")], Some(&format!("cursor{page}")))));
+        }
+        let (twitch, thread, _) = recording_server(replies);
+        let mut session = Session::from_stored("app", saved()).unwrap();
+        let followed = twitch.followed_channels(&mut session).await.unwrap();
+        assert!(followed.truncated);
+        assert_eq!(followed.logins.len(), FOLLOW_PAGE_LIMIT);
+        thread.join().unwrap();
     }
 }
