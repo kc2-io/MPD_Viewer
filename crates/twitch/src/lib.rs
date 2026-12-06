@@ -104,6 +104,9 @@ impl Session {
         StoredSession { version: 1, client_id: self.client_id.clone(), access: self.access.clone(),
             refresh: self.refresh.clone(), user_id: self.user_id.clone() }
     }
+    /// A rotated refresh token exists only in memory until the store accepts it.
+    /// Callers must not discard such a session except by explicit Disconnect.
+    pub fn persist_pending(&self) -> bool { self.persist_pending }
     /// True only after a successful validation reported the follows scope.
     pub fn can_read_follows(&self) -> bool {
         !self.validation_pending && self.scopes.iter().any(|scope| scope == FOLLOWS_SCOPE)
@@ -363,30 +366,30 @@ impl Twitch {
     /// before its replacement is stored.
     pub async fn followed_channels_with_store(&self, session: &tokio::sync::Mutex<Session>, store: &dyn SessionStore,
         cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<Followed, ApiError> {
-        {
-            let mut guard = session.lock().await;
-            self.ready(&mut guard, store).await?;
-            if !guard.can_read_follows() { return Err(missing_follows_scope()); }
-        }
+        let cancelled_error = || ApiError::new("Followed-channel import was cancelled.");
         let mut logins = Vec::new();
         let mut cursor: Option<String> = None;
         let mut cursors = HashSet::new();
         let mut refreshed = false;
         let mut pages = 0;
         while pages < FOLLOW_PAGE_LIMIT {
-            if cancelled() { return Err(ApiError::new("Followed-channel import was cancelled.")); }
+            // Upkeep and scope are rechecked under the lock before every page:
+            // polling may have rotated or invalidated the token while unlocked.
             let (client_id, access, user_id) = {
-                let guard = session.lock().await;
+                let mut guard = session.lock().await;
+                if cancelled() { return Err(cancelled_error()); }
+                self.ready(&mut guard, store).await?;
+                if !guard.can_read_follows() { return Err(missing_follows_scope()); }
                 (guard.client_id.clone(), guard.access.clone(), guard.user_id.clone())
             };
             let page = match self.followed_page(&client_id, &access, &user_id, cursor.as_deref()).await {
                 Err(error) if error.invalid_access && !refreshed => {
                     refreshed = true;
                     let mut guard = session.lock().await;
-                    // Polling may already have rotated the token while unlocked.
+                    if cancelled() { return Err(cancelled_error()); }
+                    // Polling may already have rotated the token while unlocked;
+                    // the next iteration revalidates it either way.
                     if guard.access == access { self.refresh(&mut guard, store).await?; }
-                    self.ready(&mut guard, store).await?;
-                    if !guard.can_read_follows() { return Err(missing_follows_scope()); }
                     continue;
                 }
                 // The validated token has the scope, so this is retryable, not a missing grant.
@@ -454,6 +457,10 @@ mod persistence_tests {
     }
     /// Also records each request line ("GET /path?query HTTP/1.1") in order.
     fn recording_server(replies: Vec<(u16, String)>) -> (Twitch, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        hooked_server(replies, |_| {})
+    }
+    /// `hook` runs with each request line while the client is awaiting the reply.
+    fn hooked_server(replies: Vec<(u16, String)>, hook: impl Fn(&str) + Send + 'static) -> (Twitch, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -483,7 +490,9 @@ mod persistence_tests {
                         if request.len() >= end + 4 + length { break; }
                     }
                 }
-                log.lock().unwrap().push(String::from_utf8_lossy(&request).lines().next().unwrap_or("").to_owned());
+                let line = String::from_utf8_lossy(&request).lines().next().unwrap_or("").to_owned();
+                hook(&line);
+                log.lock().unwrap().push(line);
                 write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
@@ -604,13 +613,16 @@ mod persistence_tests {
     }
     #[tokio::test]
     async fn imports_every_page_in_twitch_order() {
-        let (twitch, thread, requests) = recording_server(vec![(200, VALID_FOLLOWS.into()),
-            (200, followed_page(&["Newest", "second"], Some("c1"))), (200, followed_page(&["oldest"], None))]);
-        let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
-        // The session lock is free at every page boundary, so polling is never starved.
-        let unlocked = std::sync::atomic::AtomicUsize::new(0);
-        let probe = || { if session.try_lock().is_ok() { unlocked.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } false };
-        let followed = twitch.followed_channels(&session, &probe).await.unwrap();
+        let session = Arc::new(tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap()));
+        // The session lock is free while each page request is in flight, so polling is never starved.
+        let unlocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (probe_session, probe_count) = (session.clone(), unlocked.clone());
+        let (twitch, thread, requests) = hooked_server(vec![(200, VALID_FOLLOWS.into()),
+            (200, followed_page(&["Newest", "second"], Some("c1"))), (200, followed_page(&["oldest"], None))],
+            move |line| if line.starts_with("GET /channels/followed") && probe_session.try_lock().is_ok() {
+                probe_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        let followed = twitch.followed_channels(&session, &|| false).await.unwrap();
         assert_eq!(unlocked.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(followed.logins, ["newest", "second", "oldest"]);
         assert!(!followed.truncated);
@@ -661,12 +673,13 @@ mod persistence_tests {
         thread.join().unwrap();
     }
     #[tokio::test]
-    async fn cancellation_stops_before_any_followed_page_is_requested() {
-        let (twitch, thread, requests) = recording_server(vec![(200, VALID_FOLLOWS.into())]);
+    async fn cancellation_stops_before_any_request() {
+        let (twitch, thread, requests) = recording_server(vec![]);
         let session = tokio::sync::Mutex::new(Session::from_stored("app", saved()).unwrap());
         assert!(twitch.followed_channels(&session, &|| true).await.is_err());
         thread.join().unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        // Cancelled before token upkeep: no validation, refresh, or Helix request.
+        assert!(requests.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn very_long_follow_lists_are_truncated_at_the_page_limit() {

@@ -136,7 +136,8 @@ pub enum Message {
     },
     Recovered { epoch: u64, outcome: RecoveryOutcome<Credentials>,
     },
-    FollowsImported { id: u64, epoch: u64, result: Result<Followed, ApiError>,
+    /// `None` means the import worker panicked.
+    FollowsImported { id: u64, epoch: u64, result: Option<Result<Followed, ApiError>>,
     },
     Polled { id: u64, generation: u64, epoch: u64, monitored: bool,
         result: Result<HashMap<String, Stream>, ApiError>,
@@ -474,7 +475,7 @@ impl Controller {
             Action::SetDemo { demo } => {
                 // Idempotent updates must not restart recovery while a token is rotating.
                 if demo == self.settings.demo { return Ok(()); }
-                if self.importing.is_some() { return Err("Wait for the followed-channel import to finish before changing data sources.".into()); }
+                self.ensure_session_settled("changing data sources")?;
                 if self.mode != Mode::Stopped || !self.players.is_empty() {
                     return Err("Stop and wait for all players to close before changing data sources.".into(),
                     );
@@ -542,7 +543,7 @@ impl Controller {
                     }
                     return Ok(());
                 }
-                if self.importing.is_some() { return Err("Wait for the followed-channel import to finish before reconnecting.".into()); }
+                self.ensure_session_settled("reconnecting")?;
                 self.disconnected(false)?; self.auth_pending = true; self.error = None;
                 let epoch = self.auth_epoch; let tx = self.tx.clone(); let twitch = self.twitch.clone();
                 self.auth_task = Some(tokio::spawn(async move {
@@ -1241,19 +1242,27 @@ impl Controller {
         // consumes the single-use refresh token before its replacement is saved.
         // Disconnect only requests a stop between pages. Data-source changes and
         // Reconnect are refused while this runs so a rotation is never orphaned.
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             let cancelled = move || cancel.load(std::sync::atomic::Ordering::SeqCst);
-            let result = if cfg!(windows) { twitch.followed_channels_with_store(&credentials, &scope, &cancelled).await }
-                else { twitch.followed_channels(&credentials, &cancelled).await };
+            if cfg!(windows) { twitch.followed_channels_with_store(&credentials, &scope, &cancelled).await }
+            else { twitch.followed_channels(&credentials, &cancelled).await }
+        });
+        // Supervisor: a worker panic still reports, so `importing` cannot stick.
+        tokio::spawn(async move {
+            let result = worker.await.ok();
             let _ = tx.send(Message::FollowsImported { id, epoch, result }).await;
         });
         self.log("Importing followed channels from Twitch…");
         Ok(())
     }
-    fn follows_imported(&mut self, id: u64, epoch: u64, result: Result<Followed, ApiError>) {
+    fn follows_imported(&mut self, id: u64, epoch: u64, result: Option<Result<Followed, ApiError>>) {
         if self.importing != Some(id) { return; }
         self.importing = None;
         if epoch != self.auth_epoch { return; }
+        let Some(result) = result else {
+            self.error = Some("Followed-channel import stopped unexpectedly. Your channel list was not changed.".into());
+            return;
+        };
         match result {
             Ok(followed) => {
                 self.follows_scope = Some(true);
@@ -1276,6 +1285,16 @@ impl Controller {
                 self.error = Some(error.message);
             }
         }
+    }
+    /// Refuse transitions that drop the in-memory session while it may hold a
+    /// rotated refresh token the vault has not accepted yet (or is mid-request).
+    /// Explicit Disconnect remains available and intentionally forgets it.
+    fn ensure_session_settled(&self, action: &str) -> Result<(), String> {
+        if self.importing.is_some() { return Err(format!("Wait for the followed-channel import to finish before {action}.")); }
+        let unsettled = self.credentials.as_ref()
+            .is_some_and(|credentials| credentials.try_lock().map_or(true, |session| session.persist_pending()));
+        if unsettled { return Err(format!("Twitch authorization is still being checked or saved. Try again shortly before {action}, or Disconnect.")); }
+        Ok(())
     }
     fn session_follows_scope(credentials: Option<&Credentials>) -> Option<bool> {
         credentials?.try_lock().ok().map(|session| session.can_read_follows())
