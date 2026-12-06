@@ -363,6 +363,8 @@ impl Controller {
         }
     }
     fn disconnected(&mut self, forget: bool) -> Result<(), String> {
+        // Stop an in-flight import before any slower teardown work below.
+        self.import_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         let close = close_tracked_auth_window(&mut self.auth_window_epoch, |epoch| {
             crate::viewer_auth::close(&self.app, epoch)
         });
@@ -373,7 +375,6 @@ impl Controller {
         self.polling = None;
         // An in-flight import stops before its next page; a refresh already in
         // progress still completes. Its epoch is stale and its result is ignored.
-        self.import_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         self.importing = None; self.follows_scope = None;
         if let Some(task) = self.auth_task.take() { task.abort(); }
         self.auth_pending = false; self.credentials = None; self.connected_as = None;
@@ -1296,6 +1297,8 @@ impl Controller {
         let unsettled = self.polling.is_some()
             || self.credentials.as_ref().is_some_and(busy_or_unsaved)
             || self.auth_recovery.as_ref().is_some_and(|recovery| recovery.inflight
+                // Fresh device authorization not yet saved to the vault.
+                || (!recovery.validate && recovery.credentials.is_some())
                 || recovery.credentials.as_ref().is_some_and(busy_or_unsaved));
         if unsettled { return Err(format!("Twitch authorization is still being checked or saved. Try again shortly before {action}, or Disconnect.")); }
         Ok(())

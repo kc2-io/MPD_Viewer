@@ -299,7 +299,10 @@ $('pause').addEventListener('click',()=>act({type:'pause'}));
 $('stop').addEventListener('click',()=>act({type:'stop'}));
 $('refresh').addEventListener('click',()=>act({type:'refresh'}));
 $('load-demo').addEventListener('click',()=>act({type:'load_demo'}));
-$('source').addEventListener('change',()=>act({type:'set_demo',demo:$('source').value==='demo'}));
+$('source').addEventListener('change',async()=>{
+  // A refused change must not leave the selector showing an uncommitted source.
+  if(!await act({type:'set_demo',demo:$('source').value==='demo'})&&state)$('source').value=state.settings.demo?'demo':'twitch';
+});
 $('quality').addEventListener('change',()=>act({type:'set_quality',quality:$('quality').value}));
 $('layout').addEventListener('change',()=>act({type:'set_layout',layout:$('layout').value}));
 $('stream-monitor').addEventListener('change',async event=>{
