@@ -7,7 +7,7 @@ use crate::{
     storage::Store,
 };
 use mpd_core::Presence;
-use mpd_twitch::{ApiError, Session, SessionStore, Stream, Twitch};
+use mpd_twitch::{ApiError, Followed, Session, SessionStore, Stream, Twitch};
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc, time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
@@ -136,6 +136,9 @@ pub enum Message {
     },
     Recovered { epoch: u64, outcome: RecoveryOutcome<Credentials>,
     },
+    /// `None` means the import worker panicked.
+    FollowsImported { id: u64, epoch: u64, result: Option<Result<Followed, ApiError>>,
+    },
     Polled { id: u64, generation: u64, epoch: u64, monitored: bool,
         result: Result<HashMap<String, Stream>, ApiError>,
     },
@@ -254,6 +257,8 @@ pub struct Controller {
     auth_task: Option<tokio::task::JoinHandle<()>>, auth_pending: bool,
     user_code: Option<String>, auth_url: Option<String>, auth_window_epoch: Option<u64>, auth_return_epoch: Option<u64>,
     polling: Option<u64>, poll_id: u64, next_poll: Instant, not_before: Instant,
+    importing: Option<u64>, import_id: u64, follows_scope: Option<bool>,
+    import_cancel: Arc<std::sync::atomic::AtomicBool>,
     last_check: Option<Instant>, backoff: u64, error: Option<String>,
     events: VecDeque<String>, started: Instant,
     retire_retry: HashMap<String, Instant>,
@@ -279,6 +284,8 @@ impl Controller {
             credential_store: CredentialStore::new(), auth_recovery: None,
             auth_pending: false, user_code: None, auth_url: None, auth_window_epoch: None, auth_return_epoch: None, polling: None,
             poll_id: 0, next_poll: Instant::now(), not_before: Instant::now(),
+            importing: None, import_id: 0, follows_scope: None,
+            import_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_check: None, backoff: 30, error: None,
             retire_retry: HashMap::new(),
             grid: None,
@@ -356,6 +363,8 @@ impl Controller {
         }
     }
     fn disconnected(&mut self, forget: bool) -> Result<(), String> {
+        // Stop an in-flight import before any slower teardown work below.
+        self.import_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         let close = close_tracked_auth_window(&mut self.auth_window_epoch, |epoch| {
             crate::viewer_auth::close(&self.app, epoch)
         });
@@ -364,6 +373,9 @@ impl Controller {
             else { self.credential_store.begin_epoch(self.auth_epoch).map(|_| ()) };
         self.auth_recovery = None;
         self.polling = None;
+        // An in-flight import stops before its next page; a refresh already in
+        // progress still completes. Its epoch is stale and its result is ignored.
+        self.importing = None; self.follows_scope = None;
         if let Some(task) = self.auth_task.take() { task.abort(); }
         self.auth_pending = false; self.credentials = None; self.connected_as = None;
         self.user_code = None; self.auth_url = None; self.auth_return_epoch = None; self.mark_stale();
@@ -464,6 +476,7 @@ impl Controller {
             Action::SetDemo { demo } => {
                 // Idempotent updates must not restart recovery while a token is rotating.
                 if demo == self.settings.demo { return Ok(()); }
+                self.ensure_session_settled("changing data sources")?;
                 if self.mode != Mode::Stopped || !self.players.is_empty() {
                     return Err("Stop and wait for all players to close before changing data sources.".into(),
                     );
@@ -531,6 +544,7 @@ impl Controller {
                     }
                     return Ok(());
                 }
+                self.ensure_session_settled("reconnecting")?;
                 self.disconnected(false)?; self.auth_pending = true; self.error = None;
                 let epoch = self.auth_epoch; let tx = self.tx.clone(); let twitch = self.twitch.clone();
                 self.auth_task = Some(tokio::spawn(async move {
@@ -543,6 +557,7 @@ impl Controller {
                     let _ = tx.send(Message::Authorized { epoch, result }).await;
                 }));
             }
+            Action::ImportFollows {} => self.import_follows()?,
             Action::Disconnect => { self.disconnected(true)?; self.log("Monitoring disconnected. API tokens were cleared; Twitch website sign-in is unchanged."); }
             Action::Focus { login } => {
                 if let Some(p) = self.players.values().find(|p| p.login == login && !p.closing) {
@@ -1211,6 +1226,86 @@ impl Controller {
             }
         }
     }
+    fn import_follows(&mut self) -> Result<(), String> {
+        if self.settings.demo { return Err("Switch to Twitch mode to import followed channels.".into()); }
+        let credentials = match (&self.credentials, self.auth_pending) {
+            (Some(credentials), false) => credentials.clone(),
+            _ => return Err("Connect Twitch first to import followed channels.".into()),
+        };
+        if self.importing.is_some() { return Err("Already importing followed channels.".into()); }
+        let epoch = self.auth_epoch;
+        let scope = self.credential_store.begin_epoch(epoch)?;
+        self.import_id += 1; let id = self.import_id; self.importing = Some(id);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.import_cancel = cancel.clone();
+        let tx = self.tx.clone(); let twitch = self.twitch.clone();
+        // Deliberately detached and never aborted or timed out: a refresh inside
+        // consumes the single-use refresh token before its replacement is saved.
+        // Disconnect only requests a stop between pages. Data-source changes and
+        // Reconnect are refused while this runs so a rotation is never orphaned.
+        let worker = tokio::spawn(async move {
+            let cancelled = move || cancel.load(std::sync::atomic::Ordering::SeqCst);
+            if cfg!(windows) { twitch.followed_channels_with_store(&credentials, &scope, &cancelled).await }
+            else { twitch.followed_channels(&credentials, &cancelled).await }
+        });
+        // Supervisor: a worker panic still reports, so `importing` cannot stick.
+        tokio::spawn(async move {
+            let result = worker.await.ok();
+            let _ = tx.send(Message::FollowsImported { id, epoch, result }).await;
+        });
+        self.log("Importing followed channels from Twitch…");
+        Ok(())
+    }
+    fn follows_imported(&mut self, id: u64, epoch: u64, result: Option<Result<Followed, ApiError>>) {
+        if self.importing != Some(id) { return; }
+        self.importing = None;
+        if epoch != self.auth_epoch { return; }
+        let Some(result) = result else {
+            self.error = Some("Followed-channel import stopped unexpectedly. Your channel list was not changed.".into());
+            return;
+        };
+        match result {
+            Ok(followed) => {
+                self.follows_scope = Some(true);
+                // Merge into the settings current at completion so concurrent edits survive.
+                let (settings, outcome) = self.settings.with_followed(&followed.logins);
+                if !outcome.added.is_empty() {
+                    if let Err(error) = self.save(settings) {
+                        self.error = Some(format!("Could not save imported channels: {error}"));
+                        return;
+                    }
+                    for login in &outcome.added { self.presence.insert(login.clone(), Presence::default()); }
+                    self.changed();
+                }
+                self.log(outcome.summary(followed.truncated));
+            }
+            // Import errors never disconnect or forget saved authorization;
+            // live-status polling remains the authority for that decision.
+            Err(error) => {
+                if error.follows_scope_missing() { self.follows_scope = Some(false); }
+                self.error = Some(error.message);
+            }
+        }
+    }
+    /// Refuse transitions that drop the in-memory session while it may hold a
+    /// rotated refresh token the vault has not accepted yet (or is mid-request).
+    /// Explicit Disconnect remains available and intentionally forgets it.
+    fn ensure_session_settled(&self, action: &str) -> Result<(), String> {
+        if self.importing.is_some() { return Err(format!("Wait for the followed-channel import to finish before {action}.")); }
+        let busy_or_unsaved = |credentials: &Credentials| credentials.try_lock().map_or(true, |session| session.persist_pending());
+        // A spawned poll may not hold the session lock yet but can still refresh.
+        let unsettled = self.polling.is_some()
+            || self.credentials.as_ref().is_some_and(busy_or_unsaved)
+            || self.auth_recovery.as_ref().is_some_and(|recovery| recovery.inflight
+                // Fresh device authorization not yet saved to the vault.
+                || (!recovery.validate && recovery.credentials.is_some())
+                || recovery.credentials.as_ref().is_some_and(busy_or_unsaved));
+        if unsettled { return Err(format!("Twitch authorization is still being checked or saved. Try again shortly before {action}, or Disconnect.")); }
+        Ok(())
+    }
+    fn session_follows_scope(credentials: Option<&Credentials>) -> Option<bool> {
+        credentials?.try_lock().ok().map(|session| session.can_read_follows())
+    }
     fn begin_recovery(&mut self, credentials: Option<Credentials>, validate: bool) {
         self.auth_pending = true;
         self.auth_recovery = Some(PendingRecovery::new(credentials, validate));
@@ -1239,6 +1334,7 @@ impl Controller {
                 self.auth_recovery = None; self.auth_pending = false; self.auth_task = None;
                 self.connected_as = login;
                 self.credentials = outcome.credentials;
+                self.follows_scope = Self::session_follows_scope(self.credentials.as_ref());
                 self.error = None; self.not_before = Instant::now(); self.backoff = 30; self.request_poll();
                 if self.connected_as.is_some() { self.log("Twitch authorization connected and remembered securely on this Windows account."); }
                 self.close_completed_connection();
@@ -1356,6 +1452,7 @@ impl Controller {
                     demo_live: self.demo_live.contains_key(&f.login), open_error: self.failed.get(&f.login).cloned(),
                     }
             }).collect(), players, connected_as: self.connected_as.clone(), auth_pending: self.auth_pending,
+            importing_follows: self.importing.is_some(), can_import_follows: self.follows_scope,
             user_code: self.user_code.clone(), last_check_seconds: self.last_check.map(|t| t.elapsed().as_secs()),
             polling: self.polling.is_some(), next_check_seconds: self.next_poll.saturating_duration_since(Instant::now()).as_secs(),
             viewer: self.host.capabilities(self.settings.demo),
@@ -1423,7 +1520,8 @@ impl Controller {
                                     let credentials = Arc::new(Mutex::new(session));
                                     if cfg!(windows) { self.begin_recovery(Some(credentials), false); }
                                     else {
-                                        self.connected_as = Some(credentials.lock().await.login.clone()); self.credentials = Some(credentials);
+                                        self.connected_as = Some(credentials.lock().await.login.clone());
+                                        self.follows_scope = Self::session_follows_scope(Some(&credentials)); self.credentials = Some(credentials);
                                         self.error = Some("This platform keeps Twitch authorization only for this run; secure persistence is currently available on Windows.".into());
                                         self.request_poll(); self.log("Monitoring connected for this run. Verify your account in the Twitch window.");
                                         self.close_completed_connection();
@@ -1434,12 +1532,15 @@ impl Controller {
                         }
                     }
                     Some(Message::Recovered { epoch, outcome }) => self.recovered(epoch, outcome),
+                    Some(Message::FollowsImported { id, epoch, result }) => self.follows_imported(id, epoch, result),
                     Some(Message::Polled { id, generation, epoch, monitored, result }) => {
                         if self.polling == Some(id) { self.polling = None; }
                         if epoch == self.auth_epoch {
                             match result {
                                 Ok(online) => {
                                     self.backoff = 30;
+                                    // Polling revalidates hourly; publish any scope change it saw.
+                                    self.follows_scope = Self::session_follows_scope(self.credentials.as_ref()).or(self.follows_scope);
                                     if generation == self.generation {
                                         self.next_poll = Instant::now() + if monitored {
                                             monitored_poll_interval(self.settings.rescan_minutes)

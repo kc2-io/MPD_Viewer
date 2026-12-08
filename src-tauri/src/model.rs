@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// MPD Tabber's public application identifier; not an OAuth token or client secret.
 pub const DEFAULT_CLIENT_ID: &str = "ha94kk20cfu1tp74pgg8isgi88cpo7";
+pub const MAX_FAVORITES: usize = 2000;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Favorite { pub login: String, pub enabled: bool, #[serde(default)] pub watch_minutes: Option<u32>,
@@ -39,7 +40,7 @@ impl Settings {
         if self.limit == 0 || self.limit > 1000 { return Err("Set a tab limit between 1 and 1000 (POC safety bound).".into()); }
         if !(1..=60).contains(&self.rescan_minutes) { return Err("Set a live-status rescan interval between 1 and 60 whole minutes.".into()); }
         if self.volume > 100 { return Err("Volume must be 0–100%.".into()); }
-        if self.favorites.len() > 2000 { return Err("POC supports at most 2000 saved favorites.".into()); }
+        if self.favorites.len() > MAX_FAVORITES { return Err("POC supports at most 2000 saved favorites.".into()); }
         let mut seen = std::collections::HashSet::new();
         for f in &self.favorites {
             if f.watch_minutes.is_some_and(|m| !(1..=1440).contains(&m)) { return Err("Timer must be 1–1440 whole minutes or Always.".into()); }
@@ -47,6 +48,46 @@ impl Settings {
             if login != f.login || !seen.insert(login) { return Err("Invalid or duplicate favorite.".into()); }
         }
         Ok(())
+    }
+    /// Appends followed channels that are not already favorites, after every
+    /// existing favorite and in the given order. Existing favorites keep their
+    /// rank, enabled state, and timer. Logins not already in canonical form are
+    /// skipped rather than rewritten.
+    pub fn with_followed(&self, logins: &[String]) -> (Settings, FollowImport) {
+        let mut next = self.clone();
+        let mut outcome = FollowImport::default();
+        let mut seen: std::collections::HashSet<String> = next.favorites.iter().map(|f| f.login.clone()).collect();
+        for login in logins {
+            if mpd_core::normalize_login(login).ok().as_deref() != Some(login.as_str()) { outcome.skipped += 1; continue; }
+            if seen.contains(login) { outcome.already_present += 1; continue; }
+            if next.favorites.len() >= MAX_FAVORITES { outcome.over_limit += 1; continue; }
+            seen.insert(login.clone());
+            next.favorites.push(Favorite { login: login.clone(), enabled: true, watch_minutes: None });
+            outcome.added.push(login.clone());
+        }
+        (next, outcome)
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct FollowImport {
+    pub added: Vec<String>,
+    pub already_present: usize,
+    pub skipped: usize,
+    pub over_limit: usize,
+}
+impl FollowImport {
+    /// Counts only: the follow list itself is personal and the event log is short.
+    pub fn summary(&self, truncated: bool) -> String {
+        let mut text = format!("Imported followed channels: {} added at the end", self.added.len());
+        if !self.added.is_empty() { text.push_str(" (enabled)"); }
+        text.push_str(&format!(", {} already listed", self.already_present));
+        if self.skipped > 0 { text.push_str(&format!(", {} skipped as invalid", self.skipped)); }
+        if self.over_limit > 0 { text.push_str(&format!(", {} not added (limit {MAX_FAVORITES})", self.over_limit)); }
+        text.push('.');
+        if truncated { text.push_str(" Twitch returned more follows than MPD Viewer reads; only the most recent were considered."); }
+        if !self.added.is_empty() { text.push_str(" Disable any you do not want opened automatically."); }
+        text
     }
 }
 
@@ -87,6 +128,7 @@ pub enum Action {
     Refresh,
     Connect {},
     Disconnect,
+    ImportFollows {},
     Focus { login: String },
     Skip { login: String },
     UndoSkip { login: String },
@@ -207,6 +249,9 @@ pub struct View {
     pub players: Vec<PlayerView>,
     pub connected_as: Option<String>,
     pub auth_pending: bool,
+    pub importing_follows: bool,
+    /// None until a connected session reports its scopes.
+    pub can_import_follows: Option<bool>,
     pub user_code: Option<String>,
     pub last_check_seconds: Option<u64>,
     pub polling: bool,
@@ -221,7 +266,7 @@ impl Default for View {
         Self { mode: Mode::Stopped,
             layout_pending: None,
             settings: Settings::default(), favorites: vec![], players: vec![],
-            connected_as: None, auth_pending: false, user_code: None, last_check_seconds: None,
+            connected_as: None, auth_pending: false, importing_follows: false, can_import_follows: None, user_code: None, last_check_seconds: None,
             polling: false, next_check_seconds: 0, viewer: ViewerCapabilities::selected(),
             player_origin: String::new(), error: None, events: vec![],
         }
@@ -310,5 +355,51 @@ mod layout_settings_tests {
         ] {
             assert!(serde_json::from_str::<Action>(invalid).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod follow_import_tests {
+    use super::*;
+    fn favorite(login: &str, enabled: bool, watch_minutes: Option<u32>) -> Favorite {
+        Favorite { login: login.into(), enabled, watch_minutes }
+    }
+    fn logins(values: &[&str]) -> Vec<String> { values.iter().map(|v| (*v).to_owned()).collect() }
+    #[test]
+    fn appends_only_new_follows_and_keeps_existing_rank_state_and_timers() {
+        let settings = Settings { favorites: vec![favorite("zeta", false, Some(10)), favorite("alpha", true, None)], ..Default::default() };
+        let (next, outcome) = settings.with_followed(&logins(&["newest", "alpha", "zeta", "older", "newest"]));
+        let order: Vec<_> = next.favorites.iter().map(|f| f.login.as_str()).collect();
+        assert_eq!(order, ["zeta", "alpha", "newest", "older"]);
+        assert!(!next.favorites[0].enabled && next.favorites[0].watch_minutes == Some(10));
+        assert!(next.favorites[2].enabled && next.favorites[2].watch_minutes.is_none());
+        assert_eq!(outcome, FollowImport { added: logins(&["newest", "older"]), already_present: 3, skipped: 0, over_limit: 0 });
+        next.validate().unwrap();
+    }
+    #[test]
+    fn reimport_is_idempotent_and_invalid_logins_are_never_rewritten() {
+        let settings = Settings::default();
+        let (once, _) = settings.with_followed(&logins(&["alpha", "@beta", "twitch.tv/gamma", "", "Delta", "x".repeat(26).as_str()]));
+        assert_eq!(once.favorites.len(), 1);
+        let (twice, outcome) = once.with_followed(&logins(&["alpha"]));
+        assert_eq!(twice.favorites.len(), 1);
+        assert_eq!(outcome, FollowImport { added: vec![], already_present: 1, skipped: 0, over_limit: 0 });
+        let (_, outcome) = settings.with_followed(&logins(&["@beta", "Delta"]));
+        assert_eq!(outcome.skipped, 2);
+    }
+    #[test]
+    fn stops_at_the_favorite_limit_without_dropping_existing_entries() {
+        let settings = Settings { favorites: (0..MAX_FAVORITES - 1).map(|i| favorite(&format!("c{i}"), true, None)).collect(), ..Default::default() };
+        let (next, outcome) = settings.with_followed(&logins(&["c0", "fresh1", "fresh2", "fresh3"]));
+        assert_eq!(next.favorites.len(), MAX_FAVORITES);
+        assert_eq!(next.favorites.last().unwrap().login, "fresh1");
+        assert_eq!(outcome, FollowImport { added: logins(&["fresh1"]), already_present: 1, skipped: 0, over_limit: 2 });
+        next.validate().unwrap();
+        assert!(outcome.summary(false).contains("2 not added"));
+    }
+    #[test]
+    fn import_action_has_a_fixed_shape() {
+        assert!(serde_json::from_str::<Action>(r#"{"type":"import_follows"}"#).is_ok());
+        assert!(serde_json::from_str::<Action>(r#"{"type":"import_follows","logins":["x"]}"#).is_err());
     }
 }
