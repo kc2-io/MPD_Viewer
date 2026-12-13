@@ -338,6 +338,69 @@ def live_commit(repo: str, tag: str) -> str:
     raise ValueError("Too many annotated tag indirections.")
 
 
+RELEASE_ARTIFACT_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", "Linux-x64", "Linux-arm64")
+PI_OS_RELEASES = ("trixie", "bookworm")
+
+
+def require_artifact_ids() -> None:
+    """Require the immutable artifact ID each packaging job reported for this scope.
+
+    Publish downloads by these IDs rather than by name. An empty ID would make
+    download-artifact fetch every artifact in the run, so it is refused here.
+    """
+    scope = os.environ["RELEASE_SCOPE"]
+    if scope not in ("full", "multiplatform-alpha", "windows-alpha"):
+        raise ValueError(f"Unknown release scope: {scope}")
+    required = ("Windows-x64",) if scope == "windows-alpha" else RELEASE_ARTIFACT_PLATFORMS
+    seen: list[str] = []
+    for platform in RELEASE_ARTIFACT_PLATFORMS:
+        value = os.environ.get("ARTIFACT_ID_" + platform.replace("-", "_"), "")
+        if platform in required:
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError(f"Missing immutable release artifact ID for {platform}.")
+            seen.append(value)
+        elif value:
+            raise ValueError(f"Unexpected release artifact ID for {platform} in the {scope} scope.")
+    if len(set(seen)) != len(seen):
+        raise ValueError("Two release platforms reported the same artifact ID.")
+    # Each Raspberry Pi OS leg reports the Linux-arm64 artifact ID it tested;
+    # the aggregate matrix result alone is not trusted.
+    arm64 = os.environ.get("ARTIFACT_ID_Linux_arm64", "")
+    for release in PI_OS_RELEASES:
+        tested = os.environ.get("PI_OS_TESTED_" + release, "")
+        if scope == "windows-alpha":
+            if tested:
+                raise ValueError(f"Unexpected Raspberry Pi OS {release} result in the windows-alpha scope.")
+        elif tested != arm64:
+            raise ValueError(f"Raspberry Pi OS {release} did not pass on the Linux-arm64 artifact being published.")
+
+
+def merge_release_artifacts() -> None:
+    """Flatten per-job release artifacts, refusing a file name delivered twice.
+
+    download-artifact's merge-multiple silently lets a later artifact overwrite an
+    earlier file of the same name; publish would then hash whichever bytes won.
+    """
+    source = ROOT / ".release-download"
+    out = final_dir()
+    if any(out.iterdir()):
+        raise ValueError("The final release directory must start empty.")
+    owners: dict[str, Path] = {}
+    for artifact in sorted(source.iterdir()):
+        if artifact.is_symlink() or not artifact.is_dir() or not artifact.name.startswith("release-"):
+            raise ValueError(f"Unexpected release download entry: {artifact.name}")
+        for item in sorted(artifact.iterdir()):
+            if item.is_symlink() or not item.is_file():
+                raise ValueError(f"Unexpected entry in {artifact.name}: {item.name}")
+            if item.name in owners:
+                raise ValueError(f"{item.name} was delivered by both {owners[item.name].parent.name} and {artifact.name}.")
+            owners[item.name] = item
+    if not owners:
+        raise ValueError("No release artifacts were downloaded.")
+    for name, item in owners.items():
+        shutil.copyfile(item, out / name)
+
+
 def publish() -> None:
     v = env_version()
     tag = os.environ["RELEASE_TAG"]
@@ -472,7 +535,7 @@ def publish() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=["check-version", "require-lock", "pin-rust", "gate", "require-env",
-                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "publish"])
+                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "require-artifact-ids", "merge-release-artifacts", "publish"])
     p.add_argument("names", nargs="*")
     p.add_argument("--platform")
     a = p.parse_args()

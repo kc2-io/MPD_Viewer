@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import tarfile
@@ -190,6 +191,141 @@ class ReleaseTests(unittest.TestCase):
   release=(ROOT/'.github/workflows/release.yml').read_text()
   self.assertIn('package-linux --platform "${{ matrix.platform }}"',release)
   self.assertIn('name: internal-native-${{ matrix.platform }}',release)
+ def test_raspberry_pi_os_install_gates_ci_and_release(self):
+  for name in ('ci.yml','release.yml'):
+   text=(ROOT/'.github/workflows'/name).read_text(encoding='utf-8')
+   with self.subTest(workflow=name):
+    self.assertIn('release: [trixie, bookworm]',text);self.assertIn('runs-on: ubuntu-24.04-arm',text)
+    self.assertIn('bash scripts/pi-os-install-test.sh "$RELEASE"',text)
+  release=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  self.assertIn('needs: [gate, linux]',release);self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',release)
+ def test_raspberry_pi_os_images_are_pinned_by_sha256(self):
+  text=(ROOT/'scripts/pi-os-install-test.sh').read_text(encoding='utf-8')
+  urls=re.findall(r"image_url='([^']+)'",text);hashes=re.findall(r"image_sha256='([^']+)'",text)
+  self.assertEqual(len(urls),2);self.assertEqual(len(hashes),2)
+  for url in urls:self.assertRegex(url,r'\Ahttps://downloads\.raspberrypi\.com/raspios_(oldstable_)?lite_arm64/images/[^/]+/\d{4}-\d{2}-\d{2}-raspios-(trixie|bookworm)-arm64-lite\.img\.xz\Z')
+  for value in hashes:self.assertRegex(value,r'\A[0-9a-f]{64}\Z')
+  self.assertIn('sha256sum --check --strict',text);self.assertIn("--proto '=https'",text)
+ def publish_allowed(self,scope,**overrides):
+  text=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  block=text.split(chr(10)+'  publish:'+chr(10),1)[1].split('    runs-on:',1)[0]
+  self.assertIn('needs: [gate, build, windows, macos, macos_alpha, linux, pi_os]',block)
+  expr=' '.join(block.split('if: >-',1)[1].split()).strip()
+  self.assertTrue(expr.startswith('${{') and expr.endswith('}}'));expr=expr[3:-2]
+  self.assertRegex(expr,r"\A[\w\s.'()!=&|-]+\Z")
+  base={'full':dict(macos='success',macos_alpha='skipped',linux='success',pi_os='success'),
+        'multiplatform-alpha':dict(macos='skipped',macos_alpha='success',linux='success',pi_os='success'),
+        'windows-alpha':dict(macos='skipped',macos_alpha='skipped',linux='skipped',pi_os='skipped')}[scope]
+  results=dict(gate='success',build='success',windows='success',**base);results.update(overrides)
+  expr=expr.replace('!cancelled()','True').replace('&&',' and ').replace('||',' or ').replace('needs.gate.outputs.scope',repr(scope))
+  expr=re.sub(r'needs\.(\w+)\.result',lambda m:repr(results[m[1]]),expr)
+  return eval(expr,{'__builtins__':{}},{})
+ def test_publish_requires_raspberry_pi_os_gate_per_scope(self):
+  for scope in ('full','multiplatform-alpha','windows-alpha'):
+   with self.subTest(scope=scope):self.assertTrue(self.publish_allowed(scope))
+  for scope in ('full','multiplatform-alpha'):
+   for result in ('failure','skipped','cancelled'):
+    with self.subTest(scope=scope,pi_os=result):self.assertFalse(self.publish_allowed(scope,pi_os=result))
+  for result in ('success','failure'):
+   with self.subTest(scope='windows-alpha',pi_os=result):self.assertFalse(self.publish_allowed('windows-alpha',pi_os=result))
+ def test_publish_merges_release_artifacts_without_overwrites(self):
+  workflow=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  self.assertNotIn('merge-multiple',workflow);self.assertIn('python scripts/release-tools.py merge-release-artifacts',workflow)
+  download=self.root/'.release-download'
+  for artifact,name in (('release-Linux-arm64','a.deb'),('release-Windows-x64','w.zip')):
+   (download/artifact).mkdir(parents=True);(download/artifact/name).write_bytes(name.encode())
+  r.merge_release_artifacts()
+  final=self.root/'.release-assets/final'
+  self.assertEqual(sorted(p.name for p in final.iterdir()),['a.deb','w.zip']);self.assertEqual((final/'a.deb').read_bytes(),b'a.deb')
+  with self.assertRaisesRegex(ValueError,'start empty'):r.merge_release_artifacts()
+ def test_release_artifact_merge_rejects_duplicates_and_strays(self):
+  download=self.root/'.release-download'
+  for artifact in ('release-Linux-arm64','release-zzz'):
+   (download/artifact).mkdir(parents=True);(download/artifact/'MPD_Viewer-v1-Linux-arm64.deb').write_bytes(artifact.encode())
+  with self.assertRaisesRegex(ValueError,'delivered by both release-Linux-arm64 and release-zzz'):r.merge_release_artifacts()
+  self.assertEqual(list((self.root/'.release-assets/final').iterdir()),[])
+  shutil.rmtree(download);(download/'other').mkdir(parents=True)
+  with self.assertRaisesRegex(ValueError,'Unexpected release download entry'):r.merge_release_artifacts()
+  shutil.rmtree(download);(download/'release-x'/'nested').mkdir(parents=True)
+  with self.assertRaisesRegex(ValueError,'Unexpected entry in release-x'):r.merge_release_artifacts()
+  shutil.rmtree(download);download.mkdir()
+  with self.assertRaisesRegex(ValueError,'No release artifacts'):r.merge_release_artifacts()
+ def test_release_artifacts_are_tested_and_published_by_immutable_id(self):
+  text=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  self.assertNotIn('pattern: release-',text);self.assertNotIn('name: release-Linux-arm64'+chr(10)+'          path: .pi-os-packages',text)
+  self.assertEqual(text.count('        id: upload'+chr(10)),4)
+  publish=text.split(chr(10)+'  publish:'+chr(10),1)[1];pi=text.split(chr(10)+'  pi_os:'+chr(10),1)[1].split(chr(10)+'  publish:'+chr(10),1)[0]
+  self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',pi);self.assertNotIn('name: release-',pi)
+  self.assertLess(publish.index('require-artifact-ids'),publish.index('download-artifact'))
+  for platform in ('Windows-x64','macOS-arm64','macOS-x64','Linux-x64','Linux-arm64'):
+   with self.subTest(platform=platform):self.assertIn('path: .release-download/release-'+platform,publish)
+  self.assertEqual(publish.count('artifact-ids:'),5)
+  for key,platform in (('Linux_arm64','Linux-arm64'),('macOS_x64','macOS-x64')):
+   self.assertIn(key+": ${{ matrix.platform == '"+platform+"' && steps.upload.outputs.artifact-id || '' }}",text)
+ def test_require_artifact_ids_per_scope(self):
+  every={'ARTIFACT_ID_Windows_x64':'11','ARTIFACT_ID_macOS_arm64':'12','ARTIFACT_ID_macOS_x64':'13','ARTIFACT_ID_Linux_x64':'14','ARTIFACT_ID_Linux_arm64':'15','PI_OS_TESTED_trixie':'15','PI_OS_TESTED_bookworm':'15'}
+  def run(scope,**ids):
+   with patch.dict(os.environ,{'RELEASE_SCOPE':scope,**ids},clear=False):
+    for key in every:
+     if key not in ids:os.environ.pop(key,None)
+    r.require_artifact_ids()
+  for scope in ('full','multiplatform-alpha'):
+   run(scope,**every)
+   with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'Missing immutable release artifact ID for Linux-arm64'):run(scope,**{k:v for k,v in every.items() if k!='ARTIFACT_ID_Linux_arm64'})
+   for release in ('trixie','bookworm'):
+    for value in ('','14','16'):
+     with self.subTest(scope=scope,release=release,tested=value),self.assertRaisesRegex(ValueError,'Raspberry Pi OS '+release+' did not pass'):run(scope,**{**every,'PI_OS_TESTED_'+release:value})
+   with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'Missing'):run(scope,**{**every,'ARTIFACT_ID_macOS_x64':'abc'})
+   with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'same artifact ID'):run(scope,**{**every,'ARTIFACT_ID_Linux_x64':'15'})
+  run('windows-alpha',ARTIFACT_ID_Windows_x64='11')
+  with self.assertRaisesRegex(ValueError,'Missing immutable release artifact ID for Windows-x64'):run('windows-alpha')
+  with self.assertRaisesRegex(ValueError,'Unexpected release artifact ID for Linux-arm64'):run('windows-alpha',ARTIFACT_ID_Windows_x64='11',ARTIFACT_ID_Linux_arm64='15')
+  with self.assertRaisesRegex(ValueError,'Unexpected Raspberry Pi OS trixie'):run('windows-alpha',ARTIFACT_ID_Windows_x64='11',PI_OS_TESTED_trixie='15')
+  with self.assertRaisesRegex(ValueError,'Unknown release scope'):run('nightly',**every)
+ def test_single_scope_release_artifact_merge(self):
+  download=self.root/'.release-download/release-Windows-x64';download.mkdir(parents=True)
+  (download/'MPD_Viewer-v1-Windows-x64.zip').write_bytes(b'w')
+  r.merge_release_artifacts()
+  self.assertEqual([p.name for p in (self.root/'.release-assets/final').iterdir()],['MPD_Viewer-v1-Windows-x64.zip'])
+ @staticmethod
+ def workflow_jobs(name):
+  text=(ROOT/'.github/workflows'/name).read_text(encoding='utf-8')
+  body=text.split(chr(10)+'jobs:'+chr(10),1)[1]
+  parts=re.split(r'(?m)^  ([a-z_]+):\n',body)[1:]
+  return dict(zip(parts[0::2],parts[1::2]))
+ def test_release_artifact_id_wiring_is_exact_per_platform(self):
+  jobs=self.workflow_jobs('release.yml')
+  self.assertIn('      artifact-id: ${{ steps.upload.outputs.artifact-id }}',jobs['windows'])
+  producers={'macOS-arm64':('macos','macos_alpha'),'macOS-x64':('macos','macos_alpha'),'Linux-x64':('linux',),'Linux-arm64':('linux',)}
+  for platform,owners in producers.items():
+   key=platform.replace('-','_')
+   for job in owners:
+    with self.subTest(job=job,platform=platform):
+     self.assertIn('      '+key+": ${{ matrix.platform == '"+platform+"' && steps.upload.outputs.artifact-id || '' }}",jobs[job])
+  steps=re.split(r'(?m)^      - ',jobs['publish'])
+  expected={'Windows-x64':'needs.windows.outputs.artifact-id'}
+  for platform,owners in producers.items():
+   expected[platform]=' || '.join(f'needs.{job}.outputs.{platform.replace("-","_")}' for job in owners)
+  validation=next(s for s in steps if 'require-artifact-ids' in s)
+  for platform,expr in expected.items():
+   with self.subTest(platform=platform):
+    self.assertIn(f'          ARTIFACT_ID_{platform.replace("-","_")}: ${{{{ {expr} }}}}'+chr(10),validation)
+    matching=[s for s in steps if f'path: .release-download/release-{platform}'+chr(10) in s]
+    self.assertEqual(len(matching),1)
+    self.assertIn(f'artifact-ids: ${{{{ {expr} }}}}'+chr(10),matching[0])
+    if platform=='Windows-x64':self.assertNotIn('if:',matching[0])
+    else:self.assertIn("        if: needs.gate.outputs.scope != 'windows-alpha'"+chr(10),matching[0])
+  self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',jobs['pi_os'])
+  for release in ('trixie','bookworm'):
+   with self.subTest(release=release):
+    self.assertIn('      '+release+": ${{ matrix.release == '"+release+"' && steps.tested.outputs.artifact-id || '' }}",jobs['pi_os'])
+    self.assertIn('          PI_OS_TESTED_'+release+': ${{ needs.pi_os.outputs.'+release+' }}'+chr(10),validation)
+  self.assertLess(jobs['pi_os'].index('bash scripts/pi-os-install-test.sh'),jobs['pi_os'].index('        id: tested'))
+ def test_ci_raspberry_pi_os_jobs_use_native_artifact_id(self):
+  jobs=self.workflow_jobs('ci.yml')
+  self.assertIn("      Linux_arm64: ${{ matrix.platform == 'Linux-arm64' && steps.upload.outputs.artifact-id || '' }}",jobs['native'])
+  self.assertIn('        id: upload'+chr(10),jobs['native'])
+  self.assertIn('artifact-ids: ${{ needs.native.outputs.Linux_arm64 }}',jobs['pi_os']);self.assertNotIn('name: MPD_Viewer-',jobs['pi_os'])
  def test_action_ref_resolution_is_from_tag(self):
   with patch.object(pa,'api',return_value={'object':{'type':'commit','sha':'a'*40}}) as get:
    self.assertEqual(pa.resolve('actions/checkout','v7'),'a'*40);get.assert_called_once_with('repos/actions/checkout/git/ref/tags/v7')
@@ -213,7 +349,7 @@ class ReleaseTests(unittest.TestCase):
  def test_release_has_no_unsafe_pr_trigger(self):
   text=(ROOT/'.github/workflows/release.yml').read_text();self.assertNotIn('pull_request_target',text);self.assertNotIn('workflow_run:',text)
  def test_signing_failure_not_ignored(self):
-  text=(ROOT/'.github/workflows/release.yml').read_text();self.assertNotIn('continue-on-error',text);self.assertIn('needs: [gate, build, windows, macos, macos_alpha, linux]',text);self.assertIn("needs.windows.result == 'success'",text);self.assertIn("needs.build.result == 'success'",text);self.assertIn("needs.macos.result == 'skipped'",text);self.assertIn("needs.macos_alpha.result == 'success'",text);self.assertIn("needs.linux.result == 'skipped'",text);self.assertIn('!cancelled()',text)
+  text=(ROOT/'.github/workflows/release.yml').read_text();self.assertNotIn('continue-on-error',text);self.assertIn('needs: [gate, build, windows, macos, macos_alpha, linux, pi_os]',text);self.assertEqual(text.count("needs.pi_os.result == 'success'"),2);self.assertIn("needs.pi_os.result == 'skipped'",text);self.assertIn("needs.windows.result == 'success'",text);self.assertIn("needs.build.result == 'success'",text);self.assertIn("needs.macos.result == 'skipped'",text);self.assertIn("needs.macos_alpha.result == 'success'",text);self.assertIn("needs.linux.result == 'skipped'",text);self.assertIn('!cancelled()',text)
  def test_only_signer_can_request_oidc(self):
   text=(ROOT/'.github/workflows/release.yml').read_text();self.assertEqual(text.count('id-token: write'),1)
  def test_preserve_import_snapshot(self):
