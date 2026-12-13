@@ -100,24 +100,34 @@ plugins such as `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and
 Before publishing, the `Raspberry Pi OS install` jobs download pinned
 Raspberry Pi OS Lite arm64 images (trixie and bookworm, checked by SHA-256) on
 a native Arm runner and enter fresh copies of each root filesystem with
-`systemd-nspawn`, in a private user namespace so guest packages cannot reach the
-runner. In one copy they `apt-get install` the final Linux-arm64 DEB with
-default Recommends and require no unresolved libraries, a desktop entry, real
-GStreamer decoding of an H.264/AAC sample, a viewable MPD Viewer window with a
-WebKit web process from that launch under Xvfb, and clean removal. In a second
-copy, with only GTK 3 and the GStreamer plugins added and WebKitGTK absent, the
-AppImage must decode the sample and pass the same launch check. Publication of
-the `full` and `multiplatform-alpha` scopes requires both jobs to succeed;
-`windows-alpha` requires them to be skipped. This is userland evidence only:
-there is no Pi kernel (including the Pi 5 16K-page kernel), GPU, hardware
-decoding, Wayland session or Twitch sign-in. CI runs the same jobs on the
-`Linux-arm64` PR artifact whenever the full suite runs. To move to newer images,
-edit the dated URL and its published `.img.xz.sha256` value in
+`systemd-nspawn`. The guest has a private user namespace (its root is an
+unprivileged host UID) and its own PID namespace, but shares the runner's
+kernel and network.
+
+- DEB copy: `apt-get install` the final Linux-arm64 DEB with default
+  Recommends, then require no unresolved libraries and a desktop entry.
+- AppImage copy: install only GTK 3 and the GStreamer plugins, and require
+  that WebKitGTK is absent, so WebKit must come from the AppImage.
+- In both copies, test tooling (Xvfb, D-Bus, X11 utilities, GStreamer tools)
+  is added after the package checks and listed in the log. The guest's system
+  `gst-launch-1.0` must decode an H.264/AAC sample as an unprivileged user.
+  Separately, the app must show a viewable MPD Viewer window under Xvfb with
+  a WebKit web process from that launch, and the app, window and web process
+  must all stay up for ten more seconds. The DEB must then uninstall cleanly.
+
+Publication of the `full` and `multiplatform-alpha` scopes requires both jobs
+to succeed; `windows-alpha` requires them to be skipped. This is userland
+evidence only: there is no Pi kernel (including the Pi 5 16K-page kernel), GPU,
+hardware decoding, Wayland session or Twitch sign-in. CI runs the same jobs on
+the `Linux-arm64` PR artifact whenever the full suite runs. To move to newer
+images, edit the dated URL and its published `.img.xz.sha256` value in
 `scripts/pi-os-install-test.sh`.
 
-The publish job downloads each `release-*` artifact into its own directory and
-refuses to continue if two artifacts deliver the same file name, so one job's
-artifact cannot silently replace another's asset.
+Each packaging job reports the immutable ID of the artifact it uploaded. The
+Pi OS jobs test, and the publish job downloads, artifacts only by those IDs,
+never by name, so an artifact deleted and re-uploaded later in the run cannot
+be published. Publish requires exactly the IDs its scope needs, downloads each
+artifact into its own directory, and refuses a file name delivered twice.
 
 ## CI artifacts are not releases
 

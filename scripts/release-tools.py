@@ -338,6 +338,32 @@ def live_commit(repo: str, tag: str) -> str:
     raise ValueError("Too many annotated tag indirections.")
 
 
+RELEASE_ARTIFACT_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", "Linux-x64", "Linux-arm64")
+
+
+def require_artifact_ids() -> None:
+    """Require the immutable artifact ID each packaging job reported for this scope.
+
+    Publish downloads by these IDs rather than by name. An empty ID would make
+    download-artifact fetch every artifact in the run, so it is refused here.
+    """
+    scope = os.environ["RELEASE_SCOPE"]
+    if scope not in ("full", "multiplatform-alpha", "windows-alpha"):
+        raise ValueError(f"Unknown release scope: {scope}")
+    required = ("Windows-x64",) if scope == "windows-alpha" else RELEASE_ARTIFACT_PLATFORMS
+    seen: list[str] = []
+    for platform in RELEASE_ARTIFACT_PLATFORMS:
+        value = os.environ.get("ARTIFACT_ID_" + platform.replace("-", "_"), "")
+        if platform in required:
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError(f"Missing immutable release artifact ID for {platform}.")
+            seen.append(value)
+        elif value:
+            raise ValueError(f"Unexpected release artifact ID for {platform} in the {scope} scope.")
+    if len(set(seen)) != len(seen):
+        raise ValueError("Two release platforms reported the same artifact ID.")
+
+
 def merge_release_artifacts() -> None:
     """Flatten per-job release artifacts, refusing a file name delivered twice.
 
@@ -498,7 +524,7 @@ def publish() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=["check-version", "require-lock", "pin-rust", "gate", "require-env",
-                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "merge-release-artifacts", "publish"])
+                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "require-artifact-ids", "merge-release-artifacts", "publish"])
     p.add_argument("names", nargs="*")
     p.add_argument("--platform")
     a = p.parse_args()

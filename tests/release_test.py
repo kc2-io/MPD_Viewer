@@ -198,7 +198,7 @@ class ReleaseTests(unittest.TestCase):
     self.assertIn('release: [trixie, bookworm]',text);self.assertIn('runs-on: ubuntu-24.04-arm',text)
     self.assertIn('bash scripts/pi-os-install-test.sh "$RELEASE"',text)
   release=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
-  self.assertIn('needs: [gate, linux]',release);self.assertIn('name: release-Linux-arm64',release)
+  self.assertIn('needs: [gate, linux]',release);self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',release)
  def test_raspberry_pi_os_images_are_pinned_by_sha256(self):
   text=(ROOT/'scripts/pi-os-install-test.sh').read_text(encoding='utf-8')
   urls=re.findall(r"image_url='([^']+)'",text);hashes=re.findall(r"image_sha256='([^']+)'",text)
@@ -250,6 +250,39 @@ class ReleaseTests(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'Unexpected entry in release-x'):r.merge_release_artifacts()
   shutil.rmtree(download);download.mkdir()
   with self.assertRaisesRegex(ValueError,'No release artifacts'):r.merge_release_artifacts()
+ def test_release_artifacts_are_tested_and_published_by_immutable_id(self):
+  text=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  self.assertNotIn('pattern: release-',text);self.assertNotIn('name: release-Linux-arm64'+chr(10)+'          path: .pi-os-packages',text)
+  self.assertEqual(text.count('        id: upload'+chr(10)),4)
+  publish=text.split(chr(10)+'  publish:'+chr(10),1)[1];pi=text.split(chr(10)+'  pi_os:'+chr(10),1)[1].split(chr(10)+'  publish:'+chr(10),1)[0]
+  self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',pi);self.assertNotIn('name: release-',pi)
+  self.assertLess(publish.index('require-artifact-ids'),publish.index('download-artifact'))
+  for platform in ('Windows-x64','macOS-arm64','macOS-x64','Linux-x64','Linux-arm64'):
+   with self.subTest(platform=platform):self.assertIn('path: .release-download/release-'+platform,publish)
+  self.assertEqual(publish.count('artifact-ids:'),5)
+  for key,platform in (('Linux_arm64','Linux-arm64'),('macOS_x64','macOS-x64')):
+   self.assertIn(key+": ${{ matrix.platform == '"+platform+"' && steps.upload.outputs.artifact-id || '' }}",text)
+ def test_require_artifact_ids_per_scope(self):
+  every={'ARTIFACT_ID_Windows_x64':'11','ARTIFACT_ID_macOS_arm64':'12','ARTIFACT_ID_macOS_x64':'13','ARTIFACT_ID_Linux_x64':'14','ARTIFACT_ID_Linux_arm64':'15'}
+  def run(scope,**ids):
+   with patch.dict(os.environ,{'RELEASE_SCOPE':scope,**ids},clear=False):
+    for key in every:
+     if key not in ids:os.environ.pop(key,None)
+    r.require_artifact_ids()
+  for scope in ('full','multiplatform-alpha'):
+   run(scope,**every)
+   with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'Missing immutable release artifact ID for Linux-arm64'):run(scope,**{k:v for k,v in every.items() if k!='ARTIFACT_ID_Linux_arm64'})
+   with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'Missing'):run(scope,**{**every,'ARTIFACT_ID_macOS_x64':'abc'})
+   with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'same artifact ID'):run(scope,**{**every,'ARTIFACT_ID_Linux_x64':'15'})
+  run('windows-alpha',ARTIFACT_ID_Windows_x64='11')
+  with self.assertRaisesRegex(ValueError,'Missing immutable release artifact ID for Windows-x64'):run('windows-alpha')
+  with self.assertRaisesRegex(ValueError,'Unexpected release artifact ID for Linux-arm64'):run('windows-alpha',ARTIFACT_ID_Windows_x64='11',ARTIFACT_ID_Linux_arm64='15')
+  with self.assertRaisesRegex(ValueError,'Unknown release scope'):run('nightly',**every)
+ def test_single_scope_release_artifact_merge(self):
+  download=self.root/'.release-download/release-Windows-x64';download.mkdir(parents=True)
+  (download/'MPD_Viewer-v1-Windows-x64.zip').write_bytes(b'w')
+  r.merge_release_artifacts()
+  self.assertEqual([p.name for p in (self.root/'.release-assets/final').iterdir()],['MPD_Viewer-v1-Windows-x64.zip'])
  def test_action_ref_resolution_is_from_tag(self):
   with patch.object(pa,'api',return_value={'object':{'type':'commit','sha':'a'*40}}) as get:
    self.assertEqual(pa.resolve('actions/checkout','v7'),'a'*40);get.assert_called_once_with('repos/actions/checkout/git/ref/tags/v7')

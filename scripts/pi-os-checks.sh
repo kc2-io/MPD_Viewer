@@ -29,11 +29,13 @@ if [[ "${1:-}" == --session ]]; then
     local child
     for child in $(pgrep -P "$1" || true); do echo "$child"; descendants "$child"; done
   }
+  # Print the PID of a WebKit web process descended from this launch.
   web_process() {
     local p
     for p in $(descendants "$pid"); do
       if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q WebKitWebProcess \
         || grep -qs '^WebKitWebProces' "/proc/$p/comm"; then
+        echo "$p"
         return 0
       fi
     done
@@ -58,10 +60,18 @@ if [[ "${1:-}" == --session ]]; then
     sleep 1
   done
   [[ -n "$window" ]] || { show_log; fail 'no viewable MPD Viewer window within 90 seconds'; }
+  web=''
+  for _ in $(seq 30); do
+    web=$(web_process) && break
+    sleep 1
+  done
+  [[ -n "$web" ]] || { show_log; fail 'no WebKitWebProcess descends from this launch'; }
+  echo "Window $window is viewable; WebKit web process $web belongs to launch $pid."
+  # The same app, window and web process must all survive ten more seconds.
   sleep 10
   kill -0 "$pid" 2>/dev/null || { show_log; fail 'application exited after showing its window'; }
   viewable "$window" || { show_log; fail "window $window is no longer viewable"; }
-  web_process || { show_log; fail 'no WebKitWebProcess descends from this launch'; }
+  kill -0 "$web" 2>/dev/null || { show_log; fail "WebKit web process $web exited"; }
   xwininfo -id "$window" | grep -E 'xwininfo:|Map State'
   stop_app
   trap - EXIT
@@ -91,11 +101,14 @@ smoke() {
   local label=$1; shift
   echo "::group::Launch smoke test: $label"
   new_tester
+  local rc=0
   as_tester dbus-run-session -- xvfb-run --auto-servernum \
     --server-args='-screen 0 1280x800x24 -nolisten tcp' \
-    bash "$pkg/pi-os-checks.sh" --session "$@"
+    bash "$pkg/pi-os-checks.sh" --session "$@" || rc=$?
+  # WebKit's sandbox can start its own session; sweep the test user either way.
   pkill -KILL -u "$tester" || true
   echo '::endgroup::'
+  (( rc == 0 )) || fail "$label launch smoke test failed"
 }
 
 # Decode the sample's H.264 video and AAC audio with whatever decoders

@@ -6,8 +6,10 @@
 # the DEB, the other, without the DEB's dependencies, tests the AppImage.
 #
 # The guest runs in a private user namespace (its root is an unprivileged host
-# UID) and its own PID namespace, so packages from the image and the Raspberry Pi
-# and Debian apt mirrors cannot reach the runner's processes or credentials.
+# UID) and its own PID namespace, so code from the image and the Raspberry Pi
+# and Debian apt mirrors cannot read or signal the runner's processes. It still
+# shares the host kernel and network, so the release workflow tests and publishes
+# artifacts only by the immutable IDs their packaging jobs reported.
 #
 # This proves the packages install, resolve their dependencies, decode H.264 and
 # AAC, and start with Raspberry Pi OS's own apt sources and libraries. It does
@@ -57,8 +59,10 @@ cleanup() {
     if mountpoint -q "${mounts[i]}"; then busy=1; echo "::error::${mounts[i]} is still mounted" >&2; fi
   done
   for loop in "${loops[@]}"; do sudo losetup --detach "$loop" || echo "::warning::could not detach $loop" >&2; done
-  if [[ -n "$userns_previous" ]]; then
-    sudo sysctl -q -w "kernel.apparmor_restrict_unprivileged_userns=$userns_previous"
+  if [[ -n "$userns_previous" ]] \
+    && ! sudo sysctl -q -w "kernel.apparmor_restrict_unprivileged_userns=$userns_previous"; then
+    echo "::error::could not restore apparmor_restrict_unprivileged_userns=$userns_previous" >&2
+    status=1
   fi
   # Never recurse into a guest filesystem that failed to unmount.
   if [[ -z "$busy" ]]; then sudo rm -rf --one-file-system "$work"; else status=1; fi
