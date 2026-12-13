@@ -7,15 +7,23 @@ unsigned Linux x64 DEB and AppImage packages with SHA-256 checksums.
 
 The candidate is based on `origin/main` at
 `629d39b2869386ae7360b86ac65b4fd973c7c19d`, after alpha.8. Since alpha.8 it adds
-an optional native Grid layout alongside the default Standalone windows (#42),
+an optional native Grid layout as an alternative to the default Standalone
+windows (#42),
 import of followed Twitch channels into the priority list (#56), a setting to
 open new stream windows on a selected display (#55), a timer fix that restarts
-an expired turn when no alternative favorite is live (#38), bounded retry for
+an expired turn when no eligible alternative favorite exists (#38), bounded retry for
 transient Windows WebView profile cleanup in the E2E harness (#41), and
 refreshed locked application and GitHub Actions dependencies.
 
 Followed-channel import adds the read-only `user:read:follows` OAuth scope.
 Existing monitoring connections must reconnect once; the release notes say so.
+Live Twitch acceptance of Reconnect-then-import and Grid playback with live
+Twitch pages were not observed before this candidate; the notes list them as
+unobserved.
+
+The `tauri` crate moved to 2.12.1 (#48) while the release workflow still pins
+`tauri-cli` 2.11.4. Only the tagged release workflow runs `cargo tauri bundle`
+for macOS and Linux, so that step is first exercised by the tag run.
 
 This preparation changes the workspace and Tauri versions to alpha.9, updates
 only Cargo-generated local workspace versions in the lockfile, and updates the
