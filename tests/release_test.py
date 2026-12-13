@@ -283,6 +283,40 @@ class ReleaseTests(unittest.TestCase):
   (download/'MPD_Viewer-v1-Windows-x64.zip').write_bytes(b'w')
   r.merge_release_artifacts()
   self.assertEqual([p.name for p in (self.root/'.release-assets/final').iterdir()],['MPD_Viewer-v1-Windows-x64.zip'])
+ @staticmethod
+ def workflow_jobs(name):
+  text=(ROOT/'.github/workflows'/name).read_text(encoding='utf-8')
+  body=text.split(chr(10)+'jobs:'+chr(10),1)[1]
+  parts=re.split(r'(?m)^  ([a-z_]+):\n',body)[1:]
+  return dict(zip(parts[0::2],parts[1::2]))
+ def test_release_artifact_id_wiring_is_exact_per_platform(self):
+  jobs=self.workflow_jobs('release.yml')
+  self.assertIn('      artifact-id: ${{ steps.upload.outputs.artifact-id }}',jobs['windows'])
+  producers={'macOS-arm64':('macos','macos_alpha'),'macOS-x64':('macos','macos_alpha'),'Linux-x64':('linux',),'Linux-arm64':('linux',)}
+  for platform,owners in producers.items():
+   key=platform.replace('-','_')
+   for job in owners:
+    with self.subTest(job=job,platform=platform):
+     self.assertIn('      '+key+": ${{ matrix.platform == '"+platform+"' && steps.upload.outputs.artifact-id || '' }}",jobs[job])
+  steps=re.split(r'(?m)^      - ',jobs['publish'])
+  expected={'Windows-x64':'needs.windows.outputs.artifact-id'}
+  for platform,owners in producers.items():
+   expected[platform]=' || '.join(f'needs.{job}.outputs.{platform.replace("-","_")}' for job in owners)
+  validation=next(s for s in steps if 'require-artifact-ids' in s)
+  for platform,expr in expected.items():
+   with self.subTest(platform=platform):
+    self.assertIn(f'          ARTIFACT_ID_{platform.replace("-","_")}: ${{{{ {expr} }}}}'+chr(10),validation)
+    matching=[s for s in steps if f'path: .release-download/release-{platform}'+chr(10) in s]
+    self.assertEqual(len(matching),1)
+    self.assertIn(f'artifact-ids: ${{{{ {expr} }}}}'+chr(10),matching[0])
+    if platform=='Windows-x64':self.assertNotIn('if:',matching[0])
+    else:self.assertIn("        if: needs.gate.outputs.scope != 'windows-alpha'"+chr(10),matching[0])
+  self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',jobs['pi_os'])
+ def test_ci_raspberry_pi_os_jobs_use_native_artifact_id(self):
+  jobs=self.workflow_jobs('ci.yml')
+  self.assertIn("      Linux_arm64: ${{ matrix.platform == 'Linux-arm64' && steps.upload.outputs.artifact-id || '' }}",jobs['native'])
+  self.assertIn('        id: upload'+chr(10),jobs['native'])
+  self.assertIn('artifact-ids: ${{ needs.native.outputs.Linux_arm64 }}',jobs['pi_os']);self.assertNotIn('name: MPD_Viewer-',jobs['pi_os'])
  def test_action_ref_resolution_is_from_tag(self):
   with patch.object(pa,'api',return_value={'object':{'type':'commit','sha':'a'*40}}) as get:
    self.assertEqual(pa.resolve('actions/checkout','v7'),'a'*40);get.assert_called_once_with('repos/actions/checkout/git/ref/tags/v7')

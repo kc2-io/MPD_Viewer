@@ -81,7 +81,7 @@ For example `v0.1.0-rc.1`:
 | `-macOS-x64.dmg` / `-macOS-x64-UNSIGNED.zip` | Full scope: signed/notarized/stapled Intel DMG. Manual-test alpha: unsigned, unnotarized app ZIP. |
 | `-Linux-x64.deb` / `-Linux-x64-UNSIGNED.deb` | Debian-family package; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
 | `-Linux-x64.AppImage` / `-Linux-x64-UNSIGNED.AppImage` | Linux AppImage; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
-| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package intended for 64-bit Raspberry Pi OS and similar. Install- and launch-tested in Raspberry Pi OS Lite trixie and bookworm userlands in CI; not yet verified on Pi hardware. Checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
+| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package intended for 64-bit Raspberry Pi OS and similar. Publication requires it to pass the Raspberry Pi OS Lite trixie and bookworm install and launch jobs described below; not yet verified on Pi hardware. Checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
 | `-Linux-arm64.AppImage` / `-Linux-arm64-UNSIGNED.AppImage` | aarch64 Linux AppImage that bundles its GTK/WebKit libraries; still needs host glibc 2.35+ and FUSE 2 (or `--appimage-extract-and-run`). Checksum, not native signed. 32-bit (armhf) systems are not supported. |
 | `-source.zip` | Exact tagged source archive |
 | `-player-sources.zip` | Both bundled wrapper and supplied hosted HTML, origin config and protocol addendum; not a deploy action |
@@ -123,11 +123,12 @@ the `Linux-arm64` PR artifact whenever the full suite runs. To move to newer
 images, edit the dated URL and its published `.img.xz.sha256` value in
 `scripts/pi-os-install-test.sh`.
 
-Each packaging job reports the immutable ID of the artifact it uploaded. The
-Pi OS jobs test, and the publish job downloads, artifacts only by those IDs,
-never by name, so an artifact deleted and re-uploaded later in the run cannot
-be published. Publish requires exactly the IDs its scope needs, downloads each
-artifact into its own directory, and refuses a file name delivered twice.
+In both CI and the release workflow, each packaging job reports the immutable
+ID of the artifact it uploaded. The Pi OS jobs test, and the release publish
+job downloads, artifacts only by those IDs, never by name, so an artifact
+deleted and re-uploaded later in the run can be neither tested nor published.
+Publish requires exactly the IDs its scope needs, downloads each artifact into
+its own directory, and refuses a file name delivered twice.
 
 ## CI artifacts are not releases
 

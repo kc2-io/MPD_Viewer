@@ -29,15 +29,31 @@ if [[ "${1:-}" == --session ]]; then
     local child
     for child in $(pgrep -P "$1" || true); do echo "$child"; descendants "$child"; done
   }
-  # Print the PID of a WebKit web process descended from this launch.
+  # Print "<state> <start time>" from /proc/<pid>/stat (fields 3 and 22). The
+  # command name may contain spaces, so split after its closing parenthesis.
+  proc_identity() {
+    local stat fields
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    read -r -a fields <<<"${stat##*) }"
+    echo "${fields[0]} ${fields[19]}"
+  }
+  # True while the process exists and is not a zombie or dead.
+  running() {
+    local identity; identity=$(proc_identity "$1") || return 1
+    [[ "${identity%% *}" != [ZXx] ]]
+  }
+  # Print "<pid> <start time>" for the WebKit web process worker descended from
+  # this launch. Match the worker's own executable name, not a command line:
+  # WebKit's bubblewrap launcher carries the worker path as an argument.
   web_process() {
-    local p
+    local p exe identity
     for p in $(descendants "$pid"); do
-      if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q WebKitWebProcess \
-        || grep -qs '^WebKitWebProces' "/proc/$p/comm"; then
-        echo "$p"
-        return 0
-      fi
+      exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
+      [[ "${exe##*/}" == WebKitWebProcess ]] || continue
+      running "$p" || continue
+      identity=$(proc_identity "$p") || continue
+      echo "$p ${identity#* }"
+      return 0
     done
     return 1
   }
@@ -49,7 +65,7 @@ if [[ "${1:-}" == --session ]]; then
   trap stop_app EXIT
   window=''
   for _ in $(seq 90); do
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if ! running "$pid"; then
       rc=0; wait "$pid" || rc=$?
       show_log
       fail "application exited with status $rc before showing a window"
@@ -65,13 +81,19 @@ if [[ "${1:-}" == --session ]]; then
     web=$(web_process) && break
     sleep 1
   done
-  [[ -n "$web" ]] || { show_log; fail 'no WebKitWebProcess descends from this launch'; }
-  echo "Window $window is viewable; WebKit web process $web belongs to launch $pid."
+  [[ -n "$web" ]] || { show_log; fail 'no WebKitWebProcess worker descends from this launch'; }
+  web_pid=${web%% *}
+  web_start=${web#* }
+  echo "Window $window is viewable; WebKit worker $web_pid (start $web_start) belongs to launch $pid."
   # The same app, window and web process must all survive ten more seconds.
   sleep 10
-  kill -0 "$pid" 2>/dev/null || { show_log; fail 'application exited after showing its window'; }
+  running "$pid" || { show_log; fail 'application exited after showing its window'; }
   viewable "$window" || { show_log; fail "window $window is no longer viewable"; }
-  kill -0 "$web" 2>/dev/null || { show_log; fail "WebKit web process $web exited"; }
+  running "$web_pid" || { show_log; fail "WebKit worker $web_pid exited"; }
+  identity=$(proc_identity "$web_pid") || { show_log; fail "WebKit worker $web_pid exited"; }
+  [[ "${identity#* }" == "$web_start" ]] || { show_log; fail "PID $web_pid is no longer the same WebKit worker"; }
+  [[ " $(descendants "$pid" | tr '\n' ' ') " == *" $web_pid "* ]] \
+    || { show_log; fail "WebKit worker $web_pid no longer descends from launch $pid"; }
   xwininfo -id "$window" | grep -E 'xwininfo:|Map State'
   stop_app
   trap - EXIT
