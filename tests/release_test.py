@@ -1,14 +1,18 @@
 """Offline release helper/security checks. These do not execute GitHub, Rust or signing tools."""
 import importlib.util
+import io
 import json
 import os
 import shutil
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 ROOT=Path(__file__).resolve().parents[1]
+X64,ARM64=0x3E,0xB7
+def elf(machine):return b'\x7fELF\x02\x01'+b'\0'*12+machine.to_bytes(2,'little')+b'fixture payload'
 def load(name,path):
  s=importlib.util.spec_from_file_location(name,ROOT/path);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 r=load('rt','scripts/release-tools.py');pa=load('pa','scripts/pin-actions.py');boot=load('boot','scripts/bootstrap-github.py')
@@ -86,6 +90,15 @@ class ReleaseTests(unittest.TestCase):
   p=self.root/'.release-work/windows/mpd-tabber.exe';p.parent.mkdir(parents=True);p.write_bytes(b'TEST FIXTURE NOT A SIGNED EXECUTABLE');(self.root/'LICENSE').write_text('fixture')
   with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}):r.package_windows()
   with zipfile.ZipFile(r.final_dir()/r.asset_names('1.2.3-rc.1')[0]) as z:self.assertEqual(z.read('MPD_Viewer.exe'),p.read_bytes())
+ def linux_fixture(self,machine=ARM64,deb_arch='arm64',deb_machine=None,appimage_machine=None):
+  rel=self.root/'target/release';bundle=rel/'bundle';(bundle/'deb').mkdir(parents=True,exist_ok=True);(bundle/'appimage').mkdir(exist_ok=True)
+  (rel/'mpd-tabber').write_bytes(elf(machine))
+  (bundle/'appimage/mpd.AppImage').write_bytes(elf(machine if appimage_machine is None else appimage_machine))
+  (bundle/'deb/mpd.deb').write_bytes(b'deb fixture')
+  buf=io.BytesIO()
+  with tarfile.open(fileobj=buf,mode='w') as t:
+   data=elf(machine if deb_machine is None else deb_machine);info=tarfile.TarInfo('./usr/bin/mpd-tabber');info.size=len(data);t.addfile(info,io.BytesIO(data))
+  return patch.object(r,'read_deb',return_value=(deb_arch,buf.getvalue()))
  def test_linux_refuses_missing_bundle(self):
   with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux('Linux-x64')
  def test_linux_rejects_ambiguous_bundle(self):
@@ -97,21 +110,47 @@ class ReleaseTests(unittest.TestCase):
    with self.subTest(platform=platform),patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux(platform)
   self.assertFalse(r.final_dir().exists() and any(r.final_dir().iterdir()))
  def test_full_scope_packages_linux_arm64_under_its_own_names(self):
-  p=self.root/'target/release/bundle';(p/'deb').mkdir(parents=True);(p/'appimage').mkdir()
-  (p/'deb/mpd-viewer_arm64.deb').write_bytes(b'deb');(p/'appimage/mpd-viewer_aarch64.AppImage').write_bytes(b'appimage')
-  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}):r.package_linux('Linux-arm64')
+  with self.linux_fixture(),patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}):r.package_linux('Linux-arm64')
   self.assertEqual(sorted(x.name for x in r.final_dir().iterdir()),['MPD_Viewer-v1.2.3-rc.1-Linux-arm64.AppImage','MPD_Viewer-v1.2.3-rc.1-Linux-arm64.deb'])
+  self.assertEqual((r.final_dir()/'MPD_Viewer-v1.2.3-rc.1-Linux-arm64.deb').read_bytes(),b'deb fixture')
+ def test_linux_packages_with_wrong_architecture_are_never_staged_or_released(self):
+  cases={'x64 build named arm64':dict(machine=X64,deb_arch='amd64'),
+         'tested binary is x64':dict(machine=X64,deb_arch='arm64',deb_machine=ARM64,appimage_machine=ARM64),
+         'deb control says amd64':dict(deb_arch='amd64'),
+         'deb payload is x64':dict(deb_machine=X64),
+         'appimage runtime is x64':dict(appimage_machine=X64)}
+  for name,kwargs in cases.items():
+   with self.subTest(name),self.linux_fixture(**kwargs):
+    with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaisesRegex(ValueError,'architecture'):r.package_linux('Linux-arm64')
+    with self.assertRaisesRegex(ValueError,'architecture'):r.stage_ci_linux_packages('Linux-arm64')
+  self.assertEqual(list(r.final_dir().iterdir()),[])
+  self.assertFalse((self.root/'.release-assets/ci').exists())
+ def test_arm64_packages_cannot_be_named_x64(self):
+  with self.linux_fixture(),patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaisesRegex(ValueError,'architecture'):r.package_linux('Linux-x64')
+ def test_linux_rejects_non_elf_payloads(self):
+  with self.linux_fixture():
+   (self.root/'target/release/bundle/appimage/mpd.AppImage').write_bytes(b'#!/bin/sh\n')
+   with self.assertRaisesRegex(ValueError,'ELF'):r.stage_ci_linux_packages('Linux-arm64')
+ def test_linux_deb_without_executable_rejected(self):
+  with self.linux_fixture() as read:
+   read.return_value=('arm64',self.empty_tar())
+   with self.assertRaisesRegex(ValueError,'usr/bin'):r.stage_ci_linux_packages('Linux-arm64')
+ @staticmethod
+ def empty_tar():
+  buf=io.BytesIO()
+  with tarfile.open(fileobj=buf,mode='w'):pass
+  return buf.getvalue()
  def test_ci_stages_unsigned_linux_packages(self):
-  p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'deb');(p/'a.AppImage').write_bytes(b'appimage')
-  r.stage_ci_linux_packages('Linux-arm64')
+  with self.linux_fixture():r.stage_ci_linux_packages('Linux-arm64')
   ci=self.root/'.release-assets/ci'
-  self.assertEqual((ci/'MPD_Viewer-Linux-arm64-UNSIGNED.deb').read_bytes(),b'deb')
-  self.assertEqual((ci/'MPD_Viewer-Linux-arm64-UNSIGNED.AppImage').read_bytes(),b'appimage')
+  self.assertEqual((ci/'MPD_Viewer-Linux-arm64-UNSIGNED.deb').read_bytes(),b'deb fixture')
+  self.assertEqual((ci/'MPD_Viewer-Linux-arm64-UNSIGNED.AppImage').read_bytes(),elf(ARM64))
   for platform in (None,'Windows-x64','Linux-armhf'):
    with self.subTest(platform=platform),self.assertRaises(ValueError):r.stage_ci_linux_packages(platform)
  def test_ci_stage_linux_packages_requires_both_bundles(self):
-  p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'deb')
-  with self.assertRaises(ValueError):r.stage_ci_linux_packages('Linux-arm64')
+  with self.linux_fixture():
+   (self.root/'target/release/bundle/appimage/mpd.AppImage').unlink()
+   with self.assertRaisesRegex(ValueError,'AppImage'):r.stage_ci_linux_packages('Linux-arm64')
  def test_ci_artifact_explicitly_unsigned(self):
   p=self.root/'target/release';p.mkdir(parents=True);(p/'mpd-tabber.exe').write_bytes(b'fixture');r.stage_ci('Windows-x64')
   with zipfile.ZipFile(self.root/'.release-assets/ci/MPD_Viewer-Windows-x64-UNSIGNED.zip') as z:self.assertIn(b'UNSIGNED',z.read('READ-ME-FIRST.txt'))
@@ -265,6 +304,14 @@ class ReleaseTests(unittest.TestCase):
     self.assertEqual(meta['scope'],'windows-alpha');self.assertEqual(set(meta['signing']),{'windows'})
     self.assertEqual(set(meta['assets']),set(r.release_assets(v,'windows-alpha')))
     self.assertEqual(len(list(out.iterdir())),5)
+ def test_full_publication_requires_linux_arm64_packages(self):
+  out=r.final_dir()
+  for name in r.asset_names('1.2.3-rc.1')[:7]:
+   if '-Linux-arm64.' not in name:(out/name).write_bytes(b'fixture binary')
+  env={'RELEASE_VERSION':'1.2.3-rc.1','RELEASE_TAG':'v1.2.3-rc.1','GH_REPO':'kc2-io/MPD_Viewer'}
+  with patch.dict(os.environ,env,clear=True),patch.object(r,'run',return_value='a'*40) as run,patch.object(r,'gh_json',return_value={'full_name':'kc2-io/MPD_Viewer','private':False}),patch.object(r,'live_commit',return_value='a'*40):
+   with self.assertRaisesRegex(ValueError,'incomplete'):r.publish()
+  self.assertFalse(any(c.args[:3]==('gh','release','create') for c in run.call_args_list))
  def test_alpha_publication_verified_prerelease_not_latest(self):self.alpha_publish()
  def test_alpha_missing_windows_rejected(self):self.alpha_publish(missing=True)
  def test_alpha_unexpected_macos_rejected(self):self.alpha_publish(extra='MPD_Viewer-v0.1.0-alpha.1-macOS-arm64.dmg')
@@ -273,12 +320,11 @@ class ReleaseTests(unittest.TestCase):
  def test_alpha_changed_tag_never_publishes(self):self.alpha_publish(changed_tag=True)
  def test_alpha_existing_release_never_overwritten(self):self.alpha_publish(existing=True)
  def test_multiplatform_alpha_packages_linux_as_explicitly_unsigned(self):
-  v=self.multiplatform_alpha_scope();bundle=self.root/'target/release/bundle';bundle.mkdir(parents=True)
-  (bundle/'mpd-viewer.deb').write_bytes(b'deb');(bundle/'mpd-viewer.AppImage').write_bytes(b'appimage')
-  for platform in ('Linux-x64','Linux-arm64'):
-   with patch.dict(os.environ,{'RELEASE_VERSION':v}):r.package_linux(platform)
-   self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-{platform}-UNSIGNED.deb').read_bytes(),b'deb')
-   self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-{platform}-UNSIGNED.AppImage').read_bytes(),b'appimage')
+  v=self.multiplatform_alpha_scope()
+  for platform,machine,arch in (('Linux-x64',X64,'amd64'),('Linux-arm64',ARM64,'arm64')):
+   with self.linux_fixture(machine=machine,deb_arch=arch),patch.dict(os.environ,{'RELEASE_VERSION':v}):r.package_linux(platform)
+   self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-{platform}-UNSIGNED.deb').read_bytes(),b'deb fixture')
+   self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-{platform}-UNSIGNED.AppImage').read_bytes(),elf(machine))
   self.assertEqual(len(list(r.final_dir().iterdir())),4)
  def test_multiplatform_alpha_publication_records_trust_state(self):
   v=self.multiplatform_alpha_scope();out=r.final_dir()

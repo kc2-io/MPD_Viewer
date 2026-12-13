@@ -18,12 +18,15 @@ gates. `STABLE_RELEASES_ENABLED` remains false.
 - macOS Apple Silicon and Intel artifacts are app bundles in ZIP files. They are
   explicitly named `UNSIGNED`, are not notarized, do not use the protected Apple
   signing environment, and are only for manual alpha testing.
-- Linux x64 DEB and AppImage artifacts have SHA-256 checksums but no OS-native
-  publisher signature. Their filenames explicitly include `UNSIGNED` for this
-  manual-test alpha.
+- Linux x64 and arm64 DEB and AppImage artifacts have SHA-256 checksums but no
+  OS-native publisher signature. Their filenames explicitly include `UNSIGNED`
+  for this manual-test alpha. Linux arm64 targets 64-bit Raspberry Pi OS and
+  other aarch64 Linux; it was added after alpha.8 and is not yet runtime-verified
+  on Raspberry Pi hardware.
 - Source archives, metadata and checksums remain supporting verification files.
 
-Published `v0.1.0-alpha.8` assets, which illustrate the current alpha contract:
+Published `v0.1.0-alpha.8` assets (historical; later alphas also require
+`Linux-arm64-UNSIGNED.deb` and `Linux-arm64-UNSIGNED.AppImage`):
 
 - `MPD_Viewer-v0.1.0-alpha.8-Windows-x64.zip`
 - `MPD_Viewer-v0.1.0-alpha.8-macOS-arm64-UNSIGNED.zip`
@@ -35,8 +38,9 @@ Published `v0.1.0-alpha.8` assets, which illustrate the current alpha contract:
 - `BUILD-METADATA.json`
 - `SHA256SUMS.txt`
 
-Publication requires all four native release builds, signed Windows packaging,
-both unsigned macOS app bundles, both Linux packages, the exact asset set, a
+Publication requires all five native release builds, signed Windows packaging,
+both unsigned macOS app bundles, all four Linux packages (x64 and arm64 DEB and
+AppImage, each verified against its expected architecture), the exact asset set, a
 download/hash round trip, live repository/tag rechecks and protected publication
 approval. A failed or partial matrix remains unpublished. No workflow may replace
 a failed signed Windows binary with an unsigned one.

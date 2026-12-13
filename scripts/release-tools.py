@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -17,6 +19,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 LINUX_PLATFORMS = ("Linux-x64", "Linux-arm64")
 CI_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", *LINUX_PLATFORMS)
+# Debian architecture and ELF e_machine expected for each Linux artifact platform.
+LINUX_ARCH = {"Linux-x64": ("amd64", 0x3E), "Linux-arm64": ("arm64", 0xB7)}
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
 
 
@@ -209,13 +213,55 @@ def linux_bundle(suffix: str) -> Path:
     return candidates[0]
 
 
-def stage_ci_linux_packages(platform: str) -> None:
+def elf_machine(header: bytes, label: str) -> int:
+    if len(header) < 20 or header[:4] != b"\x7fELF" or header[4:6] != b"\x02\x01":
+        raise ValueError(label + " is not a 64-bit little-endian ELF executable.")
+    return int.from_bytes(header[18:20], "little")
+
+
+def read_deb(deb: Path) -> tuple[str, bytes]:
+    """Return the package Architecture field and its filesystem tar stream."""
+    arch = run("dpkg-deb", "--field", str(deb), "Architecture", capture=True)
+    payload = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], check=True,
+                             stdout=subprocess.PIPE).stdout
+    return arch, payload
+
+
+def verified_linux_packages(platform: str) -> dict[str, Path]:
+    """Refuse packages whose binaries or metadata do not match the named platform."""
     if platform not in LINUX_PLATFORMS:
         raise ValueError("Unexpected Linux platform.")
+    deb_arch, machine = LINUX_ARCH[platform]
+    exe = ROOT / "target/release/mpd-tabber"
+    if not exe.is_file():
+        raise ValueError("Expected tested Linux binary was not found.")
+    with exe.open("rb") as f:
+        if elf_machine(f.read(20), "Tested binary") != machine:
+            raise ValueError("Tested binary architecture does not match " + platform)
+    packages = {suffix: linux_bundle(suffix) for suffix in (".deb", ".AppImage")}
+    arch, payload = read_deb(packages[".deb"])
+    if arch != deb_arch:
+        raise ValueError("DEB architecture " + repr(arch) + " does not match " + platform)
+    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+        binaries = [m for m in tar.getmembers()
+                    if m.isfile() and m.name.removeprefix("./").startswith("usr/bin/")]
+        if not binaries:
+            raise ValueError("DEB contains no usr/bin executable.")
+        for member in binaries:
+            if elf_machine(tar.extractfile(member).read(20), "DEB " + member.name) != machine:
+                raise ValueError("DEB executable architecture does not match " + platform)
+    with packages[".AppImage"].open("rb") as f:
+        if elf_machine(f.read(20), "AppImage runtime") != machine:
+            raise ValueError("AppImage runtime architecture does not match " + platform)
+    return packages
+
+
+def stage_ci_linux_packages(platform: str) -> None:
+    packages = verified_linux_packages(platform)
     dest = ROOT / ".release-assets/ci"
     dest.mkdir(parents=True, exist_ok=True)
-    for suffix in (".deb", ".AppImage"):
-        shutil.copy2(linux_bundle(suffix), dest / ("MPD_Viewer-" + platform + "-UNSIGNED" + suffix))
+    for suffix, package in packages.items():
+        shutil.copy2(package, dest / ("MPD_Viewer-" + platform + "-UNSIGNED" + suffix))
 
 
 def package_windows() -> None:
@@ -242,11 +288,14 @@ def package_linux(platform: str) -> None:
         names = multiplatform_alpha_asset_names(v)
     else:
         raise ValueError("Linux release packages are not permitted by the committed scope.")
+    targets = {}
     for suffix in (".deb", ".AppImage"):
         matches = [name for name in names if name.endswith((f"-{platform}{suffix}", f"-{platform}-UNSIGNED{suffix}"))]
         if len(matches) != 1:
             raise ValueError("Release asset names do not identify one " + platform + suffix)
-        shutil.copy2(linux_bundle(suffix), final_dir() / matches[0])
+        targets[suffix] = matches[0]
+    for suffix, package in verified_linux_packages(platform).items():
+        shutil.copy2(package, final_dir() / targets[suffix])
 
 
 def package_macos_unsigned(platform: str) -> None:

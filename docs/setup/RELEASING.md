@@ -81,7 +81,7 @@ For example `v0.1.0-rc.1`:
 | `-macOS-x64.dmg` / `-macOS-x64-UNSIGNED.zip` | Full scope: signed/notarized/stapled Intel DMG. Manual-test alpha: unsigned, unnotarized app ZIP. |
 | `-Linux-x64.deb` / `-Linux-x64-UNSIGNED.deb` | Debian-family package; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
 | `-Linux-x64.AppImage` / `-Linux-x64-UNSIGNED.AppImage` | Linux AppImage; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
-| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package for 64-bit Raspberry Pi OS and similar; checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
+| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package intended for 64-bit Raspberry Pi OS and similar; not yet runtime-verified on Pi hardware. Checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
 | `-Linux-arm64.AppImage` / `-Linux-arm64-UNSIGNED.AppImage` | aarch64 Linux AppImage that bundles its GTK/WebKit libraries; still needs host glibc 2.35+ and FUSE 2 (or `--appimage-extract-and-run`). Checksum, not native signed. 32-bit (armhf) systems are not supported. |
 | `-source.zip` | Exact tagged source archive |
 | `-player-sources.zip` | Both bundled wrapper and supplied hosted HTML, origin config and protocol addendum; not a deploy action |
@@ -89,6 +89,13 @@ For example `v0.1.0-rc.1`:
 | `SHA256SUMS.txt` | Hashes of final distributed artifacts and metadata |
 
 The first nine names begin `MPD_Viewer-v<version>`. The example version is illustrative. Source archives are generated from the same tagged Git tree; no untracked local audit files or signing keys are included.
+
+Linux packaging refuses to stage or release a DEB/AppImage unless the tested
+binary, the DEB `Architecture` field and `usr/bin` executables, and the AppImage
+runtime all match the named platform. Neither Linux AppImage bundles GStreamer
+(`bundleMediaFramework` is off, as for x64), so video playback relies on host
+plugins such as `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and
+`gstreamer1.0-libav`.
 
 ## CI artifacts are not releases
 
