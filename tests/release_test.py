@@ -263,7 +263,7 @@ class ReleaseTests(unittest.TestCase):
   for key,platform in (('Linux_arm64','Linux-arm64'),('macOS_x64','macOS-x64')):
    self.assertIn(key+": ${{ matrix.platform == '"+platform+"' && steps.upload.outputs.artifact-id || '' }}",text)
  def test_require_artifact_ids_per_scope(self):
-  every={'ARTIFACT_ID_Windows_x64':'11','ARTIFACT_ID_macOS_arm64':'12','ARTIFACT_ID_macOS_x64':'13','ARTIFACT_ID_Linux_x64':'14','ARTIFACT_ID_Linux_arm64':'15'}
+  every={'ARTIFACT_ID_Windows_x64':'11','ARTIFACT_ID_macOS_arm64':'12','ARTIFACT_ID_macOS_x64':'13','ARTIFACT_ID_Linux_x64':'14','ARTIFACT_ID_Linux_arm64':'15','PI_OS_TESTED_trixie':'15','PI_OS_TESTED_bookworm':'15'}
   def run(scope,**ids):
    with patch.dict(os.environ,{'RELEASE_SCOPE':scope,**ids},clear=False):
     for key in every:
@@ -272,11 +272,15 @@ class ReleaseTests(unittest.TestCase):
   for scope in ('full','multiplatform-alpha'):
    run(scope,**every)
    with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'Missing immutable release artifact ID for Linux-arm64'):run(scope,**{k:v for k,v in every.items() if k!='ARTIFACT_ID_Linux_arm64'})
+   for release in ('trixie','bookworm'):
+    for value in ('','14','16'):
+     with self.subTest(scope=scope,release=release,tested=value),self.assertRaisesRegex(ValueError,'Raspberry Pi OS '+release+' did not pass'):run(scope,**{**every,'PI_OS_TESTED_'+release:value})
    with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'Missing'):run(scope,**{**every,'ARTIFACT_ID_macOS_x64':'abc'})
    with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,'same artifact ID'):run(scope,**{**every,'ARTIFACT_ID_Linux_x64':'15'})
   run('windows-alpha',ARTIFACT_ID_Windows_x64='11')
   with self.assertRaisesRegex(ValueError,'Missing immutable release artifact ID for Windows-x64'):run('windows-alpha')
   with self.assertRaisesRegex(ValueError,'Unexpected release artifact ID for Linux-arm64'):run('windows-alpha',ARTIFACT_ID_Windows_x64='11',ARTIFACT_ID_Linux_arm64='15')
+  with self.assertRaisesRegex(ValueError,'Unexpected Raspberry Pi OS trixie'):run('windows-alpha',ARTIFACT_ID_Windows_x64='11',PI_OS_TESTED_trixie='15')
   with self.assertRaisesRegex(ValueError,'Unknown release scope'):run('nightly',**every)
  def test_single_scope_release_artifact_merge(self):
   download=self.root/'.release-download/release-Windows-x64';download.mkdir(parents=True)
@@ -312,6 +316,11 @@ class ReleaseTests(unittest.TestCase):
     if platform=='Windows-x64':self.assertNotIn('if:',matching[0])
     else:self.assertIn("        if: needs.gate.outputs.scope != 'windows-alpha'"+chr(10),matching[0])
   self.assertIn('artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}',jobs['pi_os'])
+  for release in ('trixie','bookworm'):
+   with self.subTest(release=release):
+    self.assertIn('      '+release+": ${{ matrix.release == '"+release+"' && steps.tested.outputs.artifact-id || '' }}",jobs['pi_os'])
+    self.assertIn('          PI_OS_TESTED_'+release+': ${{ needs.pi_os.outputs.'+release+' }}'+chr(10),validation)
+  self.assertLess(jobs['pi_os'].index('bash scripts/pi-os-install-test.sh'),jobs['pi_os'].index('        id: tested'))
  def test_ci_raspberry_pi_os_jobs_use_native_artifact_id(self):
   jobs=self.workflow_jobs('ci.yml')
   self.assertIn("      Linux_arm64: ${{ matrix.platform == 'Linux-arm64' && steps.upload.outputs.artifact-id || '' }}",jobs['native'])

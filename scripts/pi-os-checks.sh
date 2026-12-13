@@ -50,8 +50,9 @@ if [[ "${1:-}" == --session ]]; then
     for p in $(descendants "$pid"); do
       exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
       [[ "${exe##*/}" == WebKitWebProcess ]] || continue
-      running "$p" || continue
+      # State and start time come from one /proc read.
       identity=$(proc_identity "$p") || continue
+      [[ "${identity%% *}" != [ZXx] ]] || continue
       echo "$p ${identity#* }"
       return 0
     done
@@ -89,11 +90,12 @@ if [[ "${1:-}" == --session ]]; then
   sleep 10
   running "$pid" || { show_log; fail 'application exited after showing its window'; }
   viewable "$window" || { show_log; fail "window $window is no longer viewable"; }
-  running "$web_pid" || { show_log; fail "WebKit worker $web_pid exited"; }
-  identity=$(proc_identity "$web_pid") || { show_log; fail "WebKit worker $web_pid exited"; }
-  [[ "${identity#* }" == "$web_start" ]] || { show_log; fail "PID $web_pid is no longer the same WebKit worker"; }
   [[ " $(descendants "$pid" | tr '\n' ' ') " == *" $web_pid "* ]] \
     || { show_log; fail "WebKit worker $web_pid no longer descends from launch $pid"; }
+  # After the ancestry check, one /proc read supplies both state and start time.
+  identity=$(proc_identity "$web_pid") || { show_log; fail "WebKit worker $web_pid exited"; }
+  [[ "${identity%% *}" != [ZXx] ]] || { show_log; fail "WebKit worker $web_pid exited (state ${identity%% *})"; }
+  [[ "${identity#* }" == "$web_start" ]] || { show_log; fail "PID $web_pid is no longer the same WebKit worker"; }
   xwininfo -id "$window" | grep -E 'xwininfo:|Map State'
   stop_app
   trap - EXIT

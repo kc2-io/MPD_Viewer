@@ -114,6 +114,9 @@ kernel and network.
   Separately, the app must show a viewable MPD Viewer window under Xvfb with
   a WebKit web process from that launch, and the app, window and web process
   must all stay up for ten more seconds. The DEB must then uninstall cleanly.
+- The AppImage's bundled WebKit may run its web process without the
+  bubblewrap sandbox, so its launch check is not evidence of a sandboxed
+  launch.
 
 Publication of the `full` and `multiplatform-alpha` scopes requires both jobs
 to succeed; `windows-alpha` requires them to be skipped. This is userland
@@ -123,12 +126,15 @@ the `Linux-arm64` PR artifact whenever the full suite runs. To move to newer
 images, edit the dated URL and its published `.img.xz.sha256` value in
 `scripts/pi-os-install-test.sh`.
 
-In both CI and the release workflow, each packaging job reports the immutable
-ID of the artifact it uploaded. The Pi OS jobs test, and the release publish
-job downloads, artifacts only by those IDs, never by name, so an artifact
-deleted and re-uploaded later in the run can be neither tested nor published.
-Publish requires exactly the IDs its scope needs, downloads each artifact into
-its own directory, and refuses a file name delivered twice.
+In the release workflow every packaging job, one per platform, reports the
+immutable ID of the artifact it uploaded; in CI, `Native (Linux-arm64)` reports
+its artifact ID. The Pi OS jobs test, and the release publish job downloads,
+artifacts only by those IDs, never by name, so an artifact deleted and
+re-uploaded later in the run can be neither tested nor published. Publish
+requires exactly the IDs its scope needs, and each Raspberry Pi OS leg must
+report that it tested the same Linux-arm64 artifact ID that publish downloads;
+the aggregate matrix result alone is not trusted. Publish downloads each
+artifact into its own directory and refuses a file name delivered twice.
 
 ## CI artifacts are not releases
 

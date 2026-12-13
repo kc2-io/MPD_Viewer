@@ -339,6 +339,7 @@ def live_commit(repo: str, tag: str) -> str:
 
 
 RELEASE_ARTIFACT_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", "Linux-x64", "Linux-arm64")
+PI_OS_RELEASES = ("trixie", "bookworm")
 
 
 def require_artifact_ids() -> None:
@@ -362,6 +363,16 @@ def require_artifact_ids() -> None:
             raise ValueError(f"Unexpected release artifact ID for {platform} in the {scope} scope.")
     if len(set(seen)) != len(seen):
         raise ValueError("Two release platforms reported the same artifact ID.")
+    # Each Raspberry Pi OS leg reports the Linux-arm64 artifact ID it tested;
+    # the aggregate matrix result alone is not trusted.
+    arm64 = os.environ.get("ARTIFACT_ID_Linux_arm64", "")
+    for release in PI_OS_RELEASES:
+        tested = os.environ.get("PI_OS_TESTED_" + release, "")
+        if scope == "windows-alpha":
+            if tested:
+                raise ValueError(f"Unexpected Raspberry Pi OS {release} result in the windows-alpha scope.")
+        elif tested != arm64:
+            raise ValueError(f"Raspberry Pi OS {release} did not pass on the Linux-arm64 artifact being published.")
 
 
 def merge_release_artifacts() -> None:
