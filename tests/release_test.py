@@ -90,20 +90,44 @@ class ReleaseTests(unittest.TestCase):
   p=self.root/'.release-work/windows/mpd-tabber.exe';p.parent.mkdir(parents=True);p.write_bytes(b'TEST FIXTURE NOT A SIGNED EXECUTABLE');(self.root/'LICENSE').write_text('fixture')
   with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}):r.package_windows()
   with zipfile.ZipFile(r.final_dir()/r.asset_names('1.2.3-rc.1')[0]) as z:self.assertEqual(z.read('MPD_Viewer.exe'),p.read_bytes())
+ @staticmethod
+ def deb_payload(*members):
+  buf=io.BytesIO()
+  with tarfile.open(fileobj=buf,mode='w') as t:
+   for name,kind,data,mode,target in members:
+    info=tarfile.TarInfo(name);info.type=kind;info.mode=mode;info.linkname=target or ''
+    info.size=len(data) if kind==tarfile.REGTYPE else 0
+    t.addfile(info,io.BytesIO(data) if kind==tarfile.REGTYPE else None)
+  return buf.getvalue()
  def linux_fixture(self,machine=ARM64,deb_arch='arm64',deb_machine=None,appimage_machine=None):
   rel=self.root/'target/release';bundle=rel/'bundle';(bundle/'deb').mkdir(parents=True,exist_ok=True);(bundle/'appimage').mkdir(exist_ok=True)
   (rel/'mpd-tabber').write_bytes(elf(machine))
   (bundle/'appimage/mpd.AppImage').write_bytes(elf(machine if appimage_machine is None else appimage_machine))
   (bundle/'deb/mpd.deb').write_bytes(b'deb fixture')
-  buf=io.BytesIO()
-  with tarfile.open(fileobj=buf,mode='w') as t:
-   data=elf(machine if deb_machine is None else deb_machine);info=tarfile.TarInfo('./usr/bin/mpd-tabber');info.size=len(data);t.addfile(info,io.BytesIO(data))
-  return patch.object(r,'read_deb',return_value=(deb_arch,buf.getvalue()))
+  payload=self.deb_payload(('./usr/',tarfile.DIRTYPE,b'',0o755,None),('./usr/bin/',tarfile.DIRTYPE,b'',0o755,None),
+                           ('./usr/bin/mpd-tabber',tarfile.REGTYPE,elf(machine if deb_machine is None else deb_machine),0o755,None))
+  return patch.object(r,'read_deb',return_value=(deb_arch,payload))
  def test_linux_refuses_missing_bundle(self):
-  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux('Linux-x64')
+  rel=self.root/'target/release';rel.mkdir(parents=True);(rel/'mpd-tabber').write_bytes(elf(X64))
+  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaisesRegex(ValueError,'exactly one Linux package with suffix .deb'):r.package_linux('Linux-x64')
  def test_linux_rejects_ambiguous_bundle(self):
-  p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'1');(p/'b.deb').write_bytes(b'2')
-  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux('Linux-x64')
+  with self.linux_fixture(machine=X64,deb_arch='amd64'):
+   (self.root/'target/release/bundle/b.deb').write_bytes(b'2')
+   with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaisesRegex(ValueError,'exactly one Linux package with suffix .deb'):r.package_linux('Linux-x64')
+  self.assertEqual(list(r.final_dir().iterdir()),[])
+ def test_deb_launcher_must_be_the_only_regular_executable(self):
+  arm,x86=elf(ARM64),elf(X64)
+  cases={'symlink to x64 binary':[('./usr/lib/mpd/helper',tarfile.REGTYPE,arm,0o755,None),('./usr/lib/mpd/real',tarfile.REGTYPE,x86,0o755,None),('./usr/bin/mpd-tabber',tarfile.SYMTYPE,b'',0o777,'../lib/mpd/real')],
+         'hard link launcher':[('./usr/lib/mpd/real',tarfile.REGTYPE,x86,0o755,None),('./usr/bin/mpd-tabber',tarfile.LNKTYPE,b'',0o755,'./usr/lib/mpd/real')],
+         'extra usr/bin helper':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None),('./usr/bin/helper',tarfile.REGTYPE,x86,0o755,None)],
+         'launcher missing':[('./usr/bin/other',tarfile.REGTYPE,arm,0o755,None)],
+         'not executable':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o644,None)],
+         'duplicate launcher':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None),('usr/bin/mpd-tabber',tarfile.REGTYPE,x86,0o755,None)]}
+  for name,members in cases.items():
+   with self.subTest(name),self.linux_fixture() as read:
+    read.return_value=('arm64',self.deb_payload(*members))
+    with self.assertRaisesRegex(ValueError,'usr/bin'):r.stage_ci_linux_packages('Linux-arm64')
+  self.assertFalse((self.root/'.release-assets/ci').exists())
  def test_linux_rejects_unknown_platform(self):
   p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'1');(p/'a.AppImage').write_bytes(b'2')
   for platform in (None,'Linux-armhf','Linux','macOS-arm64'):

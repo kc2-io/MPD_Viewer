@@ -21,6 +21,7 @@ LINUX_PLATFORMS = ("Linux-x64", "Linux-arm64")
 CI_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", *LINUX_PLATFORMS)
 # Debian architecture and ELF e_machine expected for each Linux artifact platform.
 LINUX_ARCH = {"Linux-x64": ("amd64", 0x3E), "Linux-arm64": ("arm64", 0xB7)}
+DEB_LAUNCHER = "usr/bin/mpd-tabber"
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
 
 
@@ -243,13 +244,18 @@ def verified_linux_packages(platform: str) -> dict[str, Path]:
     if arch != deb_arch:
         raise ValueError("DEB architecture " + repr(arch) + " does not match " + platform)
     with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
-        binaries = [m for m in tar.getmembers()
-                    if m.isfile() and m.name.removeprefix("./").startswith("usr/bin/")]
-        if not binaries:
-            raise ValueError("DEB contains no usr/bin executable.")
-        for member in binaries:
-            if elf_machine(tar.extractfile(member).read(20), "DEB " + member.name) != machine:
-                raise ValueError("DEB executable architecture does not match " + platform)
+        # The launcher must be the only usr/bin entry and a real executable file:
+        # a symlink or hard link could point the launcher at another architecture.
+        entries = [m for m in tar.getmembers()
+                   if not m.isdir() and m.name.removeprefix("./").startswith("usr/bin/")]
+        launcher = DEB_LAUNCHER
+        if [m.name.removeprefix("./") for m in entries] != [launcher]:
+            raise ValueError("DEB usr/bin must contain only " + launcher)
+        member = entries[0]
+        if not member.isreg() or not member.mode & 0o111:
+            raise ValueError("DEB " + launcher + " must be a regular executable file, not a link.")
+        if elf_machine(tar.extractfile(member).read(20), "DEB " + launcher) != machine:
+            raise ValueError("DEB executable architecture does not match " + platform)
     with packages[".AppImage"].open("rb") as f:
         if elf_machine(f.read(20), "AppImage runtime") != machine:
             raise ValueError("AppImage runtime architecture does not match " + platform)
