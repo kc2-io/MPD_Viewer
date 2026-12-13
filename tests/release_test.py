@@ -119,10 +119,10 @@ class ReleaseTests(unittest.TestCase):
   arm,x86=elf(ARM64),elf(X64)
   cases={'symlink to x64 binary':[('./usr/lib/mpd/helper',tarfile.REGTYPE,arm,0o755,None),('./usr/lib/mpd/real',tarfile.REGTYPE,x86,0o755,None),('./usr/bin/mpd-tabber',tarfile.SYMTYPE,b'',0o777,'../lib/mpd/real')],
          'hard link launcher':[('./usr/lib/mpd/real',tarfile.REGTYPE,x86,0o755,None),('./usr/bin/mpd-tabber',tarfile.LNKTYPE,b'',0o755,'./usr/lib/mpd/real')],
-         'extra usr/bin helper':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None),('./usr/bin/helper',tarfile.REGTYPE,x86,0o755,None)],
+         'extra usr/bin helper':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None),('./usr/bin/helper',tarfile.REGTYPE,arm,0o755,None)],
          'launcher missing':[('./usr/bin/other',tarfile.REGTYPE,arm,0o755,None)],
          'not executable':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o644,None)],
-         'duplicate launcher':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None),('usr/bin/mpd-tabber',tarfile.REGTYPE,x86,0o755,None)]}
+         'duplicate launcher':[('./usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None),('usr/bin/mpd-tabber',tarfile.REGTYPE,arm,0o755,None)]}
   for name,members in cases.items():
    with self.subTest(name),self.linux_fixture() as read:
     read.return_value=('arm64',self.deb_payload(*members))

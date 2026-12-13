@@ -229,7 +229,13 @@ def read_deb(deb: Path) -> tuple[str, bytes]:
 
 
 def verified_linux_packages(platform: str) -> dict[str, Path]:
-    """Refuse packages whose binaries or metadata do not match the named platform."""
+    """Refuse packages whose binaries or metadata do not match the named platform.
+
+    This guards against mislabeling by the trusted, pinned build tooling (wrong
+    runner, wrong or stale bundle picked up). It is not an adversarial archive
+    validator: anything able to craft the DEB inside the build job already
+    controls the binary it contains.
+    """
     if platform not in LINUX_PLATFORMS:
         raise ValueError("Unexpected Linux platform.")
     deb_arch, machine = LINUX_ARCH[platform]
