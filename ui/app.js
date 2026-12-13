@@ -221,6 +221,7 @@ function renderStreamMonitor(s) {
 
 function render(s) {
   state=s;
+  $('app-version').textContent=s.app_version?`v${s.app_version}`:''; $('app-version').hidden=!s.app_version;
   if(document.activeElement!==$('layout'))$('layout').value=s.layout_pending??s.settings.viewer_layout??'standalone';
   $('layout').disabled=s.players.some(p=>p.closing)||Boolean(s.layout_pending&&s.mode==='stopped');
   $('layout-description').textContent=s.settings.viewer_layout==='grid'?'One grid window in priority order. Focus a player to interact with it.':'Separate native viewer windows. Focus a player to watch or interact with it.';
