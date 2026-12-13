@@ -15,6 +15,8 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+LINUX_PLATFORMS = ("Linux-x64", "Linux-arm64")
+CI_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", *LINUX_PLATFORMS)
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
 
 
@@ -159,7 +161,8 @@ def final_dir() -> Path:
 def asset_names(v: str) -> list[str]:
     return [f"MPD_Viewer-v{v}-Windows-x64.zip", f"MPD_Viewer-v{v}-macOS-arm64.dmg",
             f"MPD_Viewer-v{v}-macOS-x64.dmg", f"MPD_Viewer-v{v}-Linux-x64.deb",
-            f"MPD_Viewer-v{v}-Linux-x64.AppImage", f"MPD_Viewer-v{v}-source.zip",
+            f"MPD_Viewer-v{v}-Linux-x64.AppImage", f"MPD_Viewer-v{v}-Linux-arm64.deb",
+            f"MPD_Viewer-v{v}-Linux-arm64.AppImage", f"MPD_Viewer-v{v}-source.zip",
             f"MPD_Viewer-v{v}-player-sources.zip"]
 
 
@@ -169,6 +172,8 @@ def multiplatform_alpha_asset_names(v: str) -> list[str]:
             f"MPD_Viewer-v{v}-macOS-x64-UNSIGNED.zip",
             f"MPD_Viewer-v{v}-Linux-x64-UNSIGNED.deb",
             f"MPD_Viewer-v{v}-Linux-x64-UNSIGNED.AppImage",
+            f"MPD_Viewer-v{v}-Linux-arm64-UNSIGNED.deb",
+            f"MPD_Viewer-v{v}-Linux-arm64-UNSIGNED.AppImage",
             f"MPD_Viewer-v{v}-source.zip",
             f"MPD_Viewer-v{v}-player-sources.zip"]
 
@@ -181,8 +186,7 @@ def env_version() -> str:
 
 
 def stage_ci(platform: str) -> None:
-    allowed = {"Windows-x64", "macOS-arm64", "macOS-x64", "Linux-x64"}
-    if platform not in allowed:
+    if platform not in CI_PLATFORMS:
         raise ValueError("Unexpected platform.")
     ext = ".exe" if platform.startswith("Windows") else ""
     dest = ROOT / ".release-assets/ci"
@@ -198,6 +202,22 @@ def stage_ci(platform: str) -> None:
                    "Twitch/webview authentication and hosted protocol integration remain unverified.\n")
 
 
+def linux_bundle(suffix: str) -> Path:
+    candidates = list((ROOT / "target/release/bundle").rglob("*" + suffix))
+    if len(candidates) != 1 or not candidates[0].is_file():
+        raise ValueError("Expected exactly one Linux package with suffix " + suffix)
+    return candidates[0]
+
+
+def stage_ci_linux_packages(platform: str) -> None:
+    if platform not in LINUX_PLATFORMS:
+        raise ValueError("Unexpected Linux platform.")
+    dest = ROOT / ".release-assets/ci"
+    dest.mkdir(parents=True, exist_ok=True)
+    for suffix in (".deb", ".AppImage"):
+        shutil.copy2(linux_bundle(suffix), dest / ("MPD_Viewer-" + platform + "-UNSIGNED" + suffix))
+
+
 def package_windows() -> None:
     v = env_version()
     exe = ROOT / ".release-work/windows/mpd-tabber.exe"
@@ -211,7 +231,9 @@ def package_windows() -> None:
                    "POC: see release notes for current hosted-player and runtime limitations.\n")
 
 
-def package_linux() -> None:
+def package_linux(platform: str) -> None:
+    if platform not in LINUX_PLATFORMS:
+        raise ValueError("Unexpected Linux platform.")
     v = env_version()
     scope = release_scope(v)
     if scope == "full":
@@ -220,12 +242,11 @@ def package_linux() -> None:
         names = multiplatform_alpha_asset_names(v)
     else:
         raise ValueError("Linux release packages are not permitted by the committed scope.")
-    bundle = ROOT / "target/release/bundle"
-    for suffix, name in [(".deb", names[3]), (".AppImage", names[4])]:
-        candidates = list(bundle.rglob("*" + suffix))
-        if len(candidates) != 1 or not candidates[0].is_file():
-            raise ValueError("Expected exactly one Linux package with suffix " + suffix)
-        shutil.copy2(candidates[0], final_dir() / name)
+    for suffix in (".deb", ".AppImage"):
+        matches = [name for name in names if name.endswith((f"-{platform}{suffix}", f"-{platform}-UNSIGNED{suffix}"))]
+        if len(matches) != 1:
+            raise ValueError("Release asset names do not identify one " + platform + suffix)
+        shutil.copy2(linux_bundle(suffix), final_dir() / matches[0])
 
 
 def package_macos_unsigned(platform: str) -> None:
@@ -317,7 +338,7 @@ def publish() -> None:
     elif scope == "multiplatform-alpha":
         platforms = ("Manual-test alpha for all three desktop families. Windows: signed x64 ZIP. "
                      "macOS: UNSIGNED and not notarized Apple Silicon and Intel app ZIPs. "
-                     "Linux: UNSIGNED x64 DEB/AppImage with SHA-256 checksums. "
+                     "Linux: UNSIGNED x64 and arm64 (64-bit Raspberry Pi OS) DEB/AppImage with SHA-256 checksums. "
                      "The macOS and Linux filenames and metadata intentionally identify their trust state.")
         install_notes = ("For macOS, extract the app ZIP; because it has no Developer ID signature or "
                          "notarization, expect Gatekeeper to warn or block it. Use it only on a test system "
@@ -325,7 +346,7 @@ def publish() -> None:
                          "verifying SHA256SUMS.txt.\n\n")
     else:
         platforms = ("Windows: signed x64 ZIP. macOS: signed/notarized Apple Silicon and Intel DMGs. "
-                     "Linux: x64 DEB/AppImage with checksums, not OS-native signed.")
+                     "Linux: x64 and arm64 DEB/AppImage with checksums, not OS-native signed.")
     if scope != "multiplatform-alpha":
         install_notes = ""
     notes.write_text(f"MPD Viewer `{tag}` from `{head}`.\n\n" + platforms + "\n\n"
@@ -390,13 +411,13 @@ def publish() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=["check-version", "require-lock", "pin-rust", "gate", "require-env",
-                                        "stage-ci", "package-windows", "package-macos-unsigned", "package-linux", "publish"])
+                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "publish"])
     p.add_argument("names", nargs="*")
     p.add_argument("--platform")
     a = p.parse_args()
     if a.command == "check-version": print(version())
     elif a.command == "require-env": require_env(a.names)
-    elif a.command in ("stage-ci", "package-macos-unsigned"): globals()[a.command.replace("-", "_")](a.platform)
+    elif a.command in ("stage-ci", "stage-ci-linux-packages", "package-macos-unsigned", "package-linux"): globals()[a.command.replace("-", "_")](a.platform)
     else: globals()[a.command.replace("-", "_")]()
 
 if __name__ == "__main__":

@@ -137,6 +137,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             "macOS-arm64",
             "macOS-x64",
             "Linux-x64",
+            "Linux-arm64",
         ):
             self.assertIn(name, workflow)
         self.assertIn("if: ${{ always() && needs.source.result == 'success' }}", workflow)

@@ -3,7 +3,8 @@
 import subprocess
 import sys
 EXPECTED = {"Windows-x64": "x86_64-pc-windows-msvc", "macOS-arm64": "aarch64-apple-darwin",
-            "macOS-x64": "x86_64-apple-darwin", "Linux-x64": "x86_64-unknown-linux-gnu"}
+            "macOS-x64": "x86_64-apple-darwin", "Linux-x64": "x86_64-unknown-linux-gnu",
+            "Linux-arm64": "aarch64-unknown-linux-gnu"}
 try:
     if len(sys.argv) != 2 or sys.argv[1] not in EXPECTED:
         raise ValueError("Specify one supported native platform.")

@@ -65,8 +65,8 @@ Do not run `just tag-release-push` after `just tag-release`; the helper rejects
 an existing tag rather than moving it. The helper never edits versions, moves
 tags, creates a repository, or enables release flags.
 
-4. GitHub validates the approved repository identity and visibility, tag form/version/annotation, main ancestry and pins. Source checks and all four native builds run without signing secrets.
-5. Approve the narrowly scoped environments when supported/configured. Windows signs/verifies. In full scope macOS signs/notarizes/staples both architectures; in the manual-test alpha scope it bundles explicitly unsigned/unnotarized apps without Apple credentials. Linux creates checksum-covered native packages.
+4. GitHub validates the approved repository identity and visibility, tag form/version/annotation, main ancestry and pins. Source checks and all five native builds (Linux arm64 on a native Arm runner) run without signing secrets.
+5. Approve the narrowly scoped environments when supported/configured. Windows signs/verifies. In full scope macOS signs/notarizes/staples both architectures; in the manual-test alpha scope it bundles explicitly unsigned/unnotarized apps without Apple credentials. Linux creates checksum-covered native packages for x64 and arm64.
 6. Publication requires the complete matrix. It checks the exact file set, creates a draft, uploads all assets, downloads and hashes them, rechecks remote identity/visibility/tag, then publishes the verified draft. A failed verification leaves the draft unpublished. It does not overwrite an existing release, even an existing draft.
 7. Download release assets from the public release; verify hashes, Windows publisher/timestamp, expected macOS Gatekeeper behavior for the declared trust state, Linux package installation and actual playback/lifecycle on representative machines. Record real outcomes separately from CI compilation.
 
@@ -81,16 +81,18 @@ For example `v0.1.0-rc.1`:
 | `-macOS-x64.dmg` / `-macOS-x64-UNSIGNED.zip` | Full scope: signed/notarized/stapled Intel DMG. Manual-test alpha: unsigned, unnotarized app ZIP. |
 | `-Linux-x64.deb` / `-Linux-x64-UNSIGNED.deb` | Debian-family package; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
 | `-Linux-x64.AppImage` / `-Linux-x64-UNSIGNED.AppImage` | Linux AppImage; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
+| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package for 64-bit Raspberry Pi OS and similar; checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
+| `-Linux-arm64.AppImage` / `-Linux-arm64-UNSIGNED.AppImage` | aarch64 Linux AppImage that bundles its GTK/WebKit libraries; still needs host glibc 2.35+ and FUSE 2 (or `--appimage-extract-and-run`). Checksum, not native signed. 32-bit (armhf) systems are not supported. |
 | `-source.zip` | Exact tagged source archive |
 | `-player-sources.zip` | Both bundled wrapper and supplied hosted HTML, origin config and protocol addendum; not a deploy action |
 | `BUILD-METADATA.json` | Repository, tag, commit, run identity, Cargo.lock hash and binary/source hashes |
 | `SHA256SUMS.txt` | Hashes of final distributed artifacts and metadata |
 
-The first seven names begin `MPD_Viewer-v<version>`. The example version is illustrative. Source archives are generated from the same tagged Git tree; no untracked local audit files or signing keys are included.
+The first nine names begin `MPD_Viewer-v<version>`. The example version is illustrative. Source archives are generated from the same tagged Git tree; no untracked local audit files or signing keys are included.
 
 ## CI artifacts are not releases
 
-PR artifacts use `MPD_Viewer-<platform>-pr<N>-UNSIGNED`; main artifacts use the commit instead of pr<N>. They are seven-day diagnostic binary ZIPs, not a signed macOS app, Linux installer, or release. Internal native transfers are retained one day; the release pipeline uses only artifacts from its own run. GitHub release assets remain attached to the public release. Source and diagnostic artifacts are now publicly accessible.
+PR artifacts use `MPD_Viewer-<platform>-pr<N>-UNSIGNED`; main artifacts use the commit instead of pr<N>. They are seven-day diagnostic binary ZIPs, not a signed macOS app, Linux installer, or release. The `Linux-arm64` artifact also carries `UNSIGNED` DEB and AppImage packages bundled from the same tested binary for manual Raspberry Pi testing; they are not release assets. Internal native transfers are retained one day; the release pipeline uses only artifacts from its own run. GitHub release assets remain attached to the public release. Source and diagnostic artifacts are now publicly accessible.
 
 ## Recovery
 

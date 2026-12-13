@@ -49,6 +49,8 @@ jobs:
             platform: macOS-x64
           - os: ubuntu-22.04
             platform: Linux-x64
+          - os: ubuntu-22.04-arm
+            platform: Linux-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
@@ -252,9 +254,17 @@ jobs:
           retention-days: 7
   linux:
     if: needs.gate.outputs.scope == 'full' || needs.gate.outputs.scope == 'multiplatform-alpha'
-    name: Package Linux x64
+    name: Package ${{ matrix.platform }}
     needs: [gate, build]
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: Linux-x64
+          - os: ubuntu-22.04-arm
+            platform: Linux-arm64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -267,7 +277,7 @@ jobs:
       - run: cargo install tauri-cli --version 2.11.4 --locked
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: internal-native-Linux-x64
+          name: internal-native-${{ matrix.platform }}
           path: .release-work
       - run: mkdir -p target/release && tar -xzf .release-work/native.tar.gz -C target/release
       - name: Bundle application, not a bare Linux executable
@@ -277,10 +287,10 @@ jobs:
       - name: Collect Linux packages
         env:
           RELEASE_VERSION: ${{ needs.gate.outputs.version }}
-        run: python scripts/release-tools.py package-linux
+        run: python scripts/release-tools.py package-linux --platform "${{ matrix.platform }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-Linux-x64
+          name: release-${{ matrix.platform }}
           path: .release-assets/final/*
           if-no-files-found: error
           retention-days: 7

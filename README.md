@@ -82,7 +82,8 @@ authorization.
 The repository has:
 
 - Read-only source and native CI on pull requests.
-- Native build/test lanes for Windows x64, Linux x64, macOS arm64, and macOS x64.
+- Native build/test lanes for Windows x64, Linux x64, Linux arm64 (64-bit
+  Raspberry Pi OS and other aarch64 Linux), macOS arm64, and macOS x64.
 - Desktop GUI fixture E2E with bounded screenshot/video evidence.
 - A fail-closed tagged-release pipeline with separate signing and publication
   environments.

@@ -79,7 +79,7 @@ class ReleaseTests(unittest.TestCase):
    with self.assertRaises(ValueError) as e:r.require_env(['TOKEN','MISSING'])
    self.assertNotIn('not-for-logs',str(e.exception));self.assertIn('MISSING',str(e.exception))
  def test_asset_names_unique_and_versioned(self):
-  names=r.asset_names('1.2.3-rc.1');self.assertEqual(len(set(names)),7);self.assertTrue(all('v1.2.3-rc.1' in n for n in names))
+  names=r.asset_names('1.2.3-rc.1');self.assertEqual(len(set(names)),9);self.assertTrue(all('v1.2.3-rc.1' in n for n in names))
  def test_sha256(self):
   p=self.root/'a';p.write_bytes(b'abc');self.assertEqual(r.digest(p),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
  def test_windows_zip_preserves_input_bytes(self):
@@ -87,13 +87,46 @@ class ReleaseTests(unittest.TestCase):
   with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}):r.package_windows()
   with zipfile.ZipFile(r.final_dir()/r.asset_names('1.2.3-rc.1')[0]) as z:self.assertEqual(z.read('MPD_Viewer.exe'),p.read_bytes())
  def test_linux_refuses_missing_bundle(self):
-  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux()
+  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux('Linux-x64')
  def test_linux_rejects_ambiguous_bundle(self):
   p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'1');(p/'b.deb').write_bytes(b'2')
-  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux()
+  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux('Linux-x64')
+ def test_linux_rejects_unknown_platform(self):
+  p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'1');(p/'a.AppImage').write_bytes(b'2')
+  for platform in (None,'Linux-armhf','Linux','macOS-arm64'):
+   with self.subTest(platform=platform),patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}),self.assertRaises(ValueError):r.package_linux(platform)
+  self.assertFalse(r.final_dir().exists() and any(r.final_dir().iterdir()))
+ def test_full_scope_packages_linux_arm64_under_its_own_names(self):
+  p=self.root/'target/release/bundle';(p/'deb').mkdir(parents=True);(p/'appimage').mkdir()
+  (p/'deb/mpd-viewer_arm64.deb').write_bytes(b'deb');(p/'appimage/mpd-viewer_aarch64.AppImage').write_bytes(b'appimage')
+  with patch.dict(os.environ,{'RELEASE_VERSION':'1.2.3-rc.1'}):r.package_linux('Linux-arm64')
+  self.assertEqual(sorted(x.name for x in r.final_dir().iterdir()),['MPD_Viewer-v1.2.3-rc.1-Linux-arm64.AppImage','MPD_Viewer-v1.2.3-rc.1-Linux-arm64.deb'])
+ def test_ci_stages_unsigned_linux_packages(self):
+  p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'deb');(p/'a.AppImage').write_bytes(b'appimage')
+  r.stage_ci_linux_packages('Linux-arm64')
+  ci=self.root/'.release-assets/ci'
+  self.assertEqual((ci/'MPD_Viewer-Linux-arm64-UNSIGNED.deb').read_bytes(),b'deb')
+  self.assertEqual((ci/'MPD_Viewer-Linux-arm64-UNSIGNED.AppImage').read_bytes(),b'appimage')
+  for platform in (None,'Windows-x64','Linux-armhf'):
+   with self.subTest(platform=platform),self.assertRaises(ValueError):r.stage_ci_linux_packages(platform)
+ def test_ci_stage_linux_packages_requires_both_bundles(self):
+  p=self.root/'target/release/bundle';p.mkdir(parents=True);(p/'a.deb').write_bytes(b'deb')
+  with self.assertRaises(ValueError):r.stage_ci_linux_packages('Linux-arm64')
  def test_ci_artifact_explicitly_unsigned(self):
   p=self.root/'target/release';p.mkdir(parents=True);(p/'mpd-tabber.exe').write_bytes(b'fixture');r.stage_ci('Windows-x64')
   with zipfile.ZipFile(self.root/'.release-assets/ci/MPD_Viewer-Windows-x64-UNSIGNED.zip') as z:self.assertIn(b'UNSIGNED',z.read('READ-ME-FIRST.txt'))
+ def test_ci_stages_linux_arm64_binary(self):
+  p=self.root/'target/release';p.mkdir(parents=True);(p/'mpd-tabber').write_bytes(b'fixture');r.stage_ci('Linux-arm64')
+  with zipfile.ZipFile(self.root/'.release-assets/ci/MPD_Viewer-Linux-arm64-UNSIGNED.zip') as z:self.assertEqual(z.read('MPD_Viewer'),b'fixture')
+  with self.assertRaises(ValueError):r.stage_ci('Linux-armhf')
+ def test_linux_arm64_built_natively_in_ci_and_release(self):
+  for name in ('ci.yml','release.yml'):
+   text=(ROOT/'.github/workflows'/name).read_text()
+   with self.subTest(workflow=name):
+    self.assertIn('- os: ubuntu-22.04-arm'+chr(10)+'            platform: Linux-arm64',text)
+  release=(ROOT/'.github/workflows/release.yml').read_text()
+  self.assertIn('package-linux --platform "${{ matrix.platform }}"',release)
+  self.assertIn('name: internal-native-${{ matrix.platform }}',release)
  def test_action_ref_resolution_is_from_tag(self):
   with patch.object(pa,'api',return_value={'object':{'type':'commit','sha':'a'*40}}) as get:
    self.assertEqual(pa.resolve('actions/checkout','v7'),'a'*40);get.assert_called_once_with('repos/actions/checkout/git/ref/tags/v7')
@@ -138,7 +171,7 @@ class ReleaseTests(unittest.TestCase):
  def test_visibility_change_after_upload_leaves_draft_unpublished(self):
   env={'RELEASE_VERSION':'1.2.3-rc.1','RELEASE_TAG':'v1.2.3-rc.1','GH_REPO':'kc2-io/MPD_Viewer'}
   out=r.final_dir()
-  for name in r.asset_names('1.2.3-rc.1')[:5]:(out/name).write_bytes(b'fixture binary')
+  for name in r.asset_names('1.2.3-rc.1')[:7]:(out/name).write_bytes(b'fixture binary')
   (self.root/'Cargo.lock').write_bytes(b'fixture lock')
   def command(*args,**kwargs):
    if args[:2]==('git','rev-parse'):return 'a'*40
@@ -188,6 +221,8 @@ class ReleaseTests(unittest.TestCase):
                           f'MPD_Viewer-v{v}-macOS-x64-UNSIGNED.zip',
                           f'MPD_Viewer-v{v}-Linux-x64-UNSIGNED.deb',
                           f'MPD_Viewer-v{v}-Linux-x64-UNSIGNED.AppImage',
+                          f'MPD_Viewer-v{v}-Linux-arm64-UNSIGNED.deb',
+                          f'MPD_Viewer-v{v}-Linux-arm64-UNSIGNED.AppImage',
                           f'MPD_Viewer-v{v}-source.zip',f'MPD_Viewer-v{v}-player-sources.zip'])
  def test_unsigned_macos_package_is_alpha_scoped_and_uses_ditto(self):
   v=self.multiplatform_alpha_scope();app=self.root/'target/release/bundle/macos/MPD Viewer.app';app.mkdir(parents=True)
@@ -240,12 +275,14 @@ class ReleaseTests(unittest.TestCase):
  def test_multiplatform_alpha_packages_linux_as_explicitly_unsigned(self):
   v=self.multiplatform_alpha_scope();bundle=self.root/'target/release/bundle';bundle.mkdir(parents=True)
   (bundle/'mpd-viewer.deb').write_bytes(b'deb');(bundle/'mpd-viewer.AppImage').write_bytes(b'appimage')
-  with patch.dict(os.environ,{'RELEASE_VERSION':v}):r.package_linux()
-  self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-Linux-x64-UNSIGNED.deb').read_bytes(),b'deb')
-  self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-Linux-x64-UNSIGNED.AppImage').read_bytes(),b'appimage')
+  for platform in ('Linux-x64','Linux-arm64'):
+   with patch.dict(os.environ,{'RELEASE_VERSION':v}):r.package_linux(platform)
+   self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-{platform}-UNSIGNED.deb').read_bytes(),b'deb')
+   self.assertEqual((r.final_dir()/f'MPD_Viewer-v{v}-{platform}-UNSIGNED.AppImage').read_bytes(),b'appimage')
+  self.assertEqual(len(list(r.final_dir().iterdir())),4)
  def test_multiplatform_alpha_publication_records_trust_state(self):
   v=self.multiplatform_alpha_scope();out=r.final_dir()
-  for name in r.multiplatform_alpha_asset_names(v)[:5]:(out/name).write_bytes(b'platform fixture')
+  for name in r.multiplatform_alpha_asset_names(v)[:7]:(out/name).write_bytes(b'platform fixture')
   (self.root/'Cargo.lock').write_bytes(b'fixture lock')
   env={'RELEASE_VERSION':v,'RELEASE_TAG':'v'+v,'GH_REPO':'kc2-io/MPD_Viewer'}
   def command(*args,**kwargs):
@@ -262,7 +299,7 @@ class ReleaseTests(unittest.TestCase):
   self.assertEqual(meta['scope'],'multiplatform-alpha')
   self.assertIn('UNSIGNED',meta['signing']['macos']);self.assertIn('No OS-native signature',meta['signing']['linux'])
   self.assertEqual(set(meta['assets']),set(r.multiplatform_alpha_asset_names(v)))
-  self.assertEqual(len(list(out.iterdir())),9)
+  self.assertEqual(len(list(out.iterdir())),11)
   self.assertIn('UNSIGNED',(self.root/'.release-work/notes.md').read_text())
   create=next(c.args for c in run.call_args_list if c.args[:3]==('gh','release','create'))
   self.assertIn('--prerelease',create)

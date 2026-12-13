@@ -72,7 +72,8 @@ action-pin changes, and missing/failed classifier output all select the full
 suite. Scheduled and manually dispatched Desktop E2E runs always select full
 execution.
 
-In lightweight mode, the four required Native check names each run a small
+In lightweight mode, each Native check name (the four required ones and
+`Native (Linux-arm64)`) runs a small
 Ubuntu job that reports native compilation as not applicable and publishes no
 binary. Desktop E2E runs one `GUI (Not-required)` decision job and produces no
 GUI evidence. These are explicit successful applicability decisions, not claims
