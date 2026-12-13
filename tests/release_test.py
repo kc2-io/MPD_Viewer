@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import tarfile
@@ -190,6 +191,21 @@ class ReleaseTests(unittest.TestCase):
   release=(ROOT/'.github/workflows/release.yml').read_text()
   self.assertIn('package-linux --platform "${{ matrix.platform }}"',release)
   self.assertIn('name: internal-native-${{ matrix.platform }}',release)
+ def test_raspberry_pi_os_install_gates_ci_and_release(self):
+  for name in ('ci.yml','release.yml'):
+   text=(ROOT/'.github/workflows'/name).read_text(encoding='utf-8')
+   with self.subTest(workflow=name):
+    self.assertIn('release: [trixie, bookworm]',text);self.assertIn('runs-on: ubuntu-24.04-arm',text)
+    self.assertIn('bash scripts/pi-os-install-test.sh "$RELEASE"',text)
+  release=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  self.assertIn('needs: [gate, linux]',release);self.assertIn('name: release-Linux-arm64',release)
+ def test_raspberry_pi_os_images_are_pinned_by_sha256(self):
+  text=(ROOT/'scripts/pi-os-install-test.sh').read_text(encoding='utf-8')
+  urls=re.findall(r"image_url='([^']+)'",text);hashes=re.findall(r"image_sha256='([^']+)'",text)
+  self.assertEqual(len(urls),2);self.assertEqual(len(hashes),2)
+  for url in urls:self.assertRegex(url,r'\Ahttps://downloads\.raspberrypi\.com/raspios_(oldstable_)?lite_arm64/images/[^/]+/\d{4}-\d{2}-\d{2}-raspios-(trixie|bookworm)-arm64-lite\.img\.xz\Z')
+  for value in hashes:self.assertRegex(value,r'\A[0-9a-f]{64}\Z')
+  self.assertIn('sha256sum --check --strict',text);self.assertIn("--proto '=https'",text)
  def test_action_ref_resolution_is_from_tag(self):
   with patch.object(pa,'api',return_value={'object':{'type':'commit','sha':'a'*40}}) as get:
    self.assertEqual(pa.resolve('actions/checkout','v7'),'a'*40);get.assert_called_once_with('repos/actions/checkout/git/ref/tags/v7')
@@ -213,7 +229,7 @@ class ReleaseTests(unittest.TestCase):
  def test_release_has_no_unsafe_pr_trigger(self):
   text=(ROOT/'.github/workflows/release.yml').read_text();self.assertNotIn('pull_request_target',text);self.assertNotIn('workflow_run:',text)
  def test_signing_failure_not_ignored(self):
-  text=(ROOT/'.github/workflows/release.yml').read_text();self.assertNotIn('continue-on-error',text);self.assertIn('needs: [gate, build, windows, macos, macos_alpha, linux]',text);self.assertIn("needs.windows.result == 'success'",text);self.assertIn("needs.build.result == 'success'",text);self.assertIn("needs.macos.result == 'skipped'",text);self.assertIn("needs.macos_alpha.result == 'success'",text);self.assertIn("needs.linux.result == 'skipped'",text);self.assertIn('!cancelled()',text)
+  text=(ROOT/'.github/workflows/release.yml').read_text();self.assertNotIn('continue-on-error',text);self.assertIn('needs: [gate, build, windows, macos, macos_alpha, linux, pi_os]',text);self.assertEqual(text.count("needs.pi_os.result == 'success'"),2);self.assertIn("needs.pi_os.result == 'skipped'",text);self.assertIn("needs.windows.result == 'success'",text);self.assertIn("needs.build.result == 'success'",text);self.assertIn("needs.macos.result == 'skipped'",text);self.assertIn("needs.macos_alpha.result == 'success'",text);self.assertIn("needs.linux.result == 'skipped'",text);self.assertIn('!cancelled()',text)
  def test_only_signer_can_request_oidc(self):
   text=(ROOT/'.github/workflows/release.yml').read_text();self.assertEqual(text.count('id-token: write'),1)
  def test_preserve_import_snapshot(self):

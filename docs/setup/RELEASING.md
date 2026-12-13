@@ -81,7 +81,7 @@ For example `v0.1.0-rc.1`:
 | `-macOS-x64.dmg` / `-macOS-x64-UNSIGNED.zip` | Full scope: signed/notarized/stapled Intel DMG. Manual-test alpha: unsigned, unnotarized app ZIP. |
 | `-Linux-x64.deb` / `-Linux-x64-UNSIGNED.deb` | Debian-family package; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
 | `-Linux-x64.AppImage` / `-Linux-x64-UNSIGNED.AppImage` | Linux AppImage; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
-| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package intended for 64-bit Raspberry Pi OS and similar; not yet runtime-verified on Pi hardware. Checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
+| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package intended for 64-bit Raspberry Pi OS and similar. Install- and launch-tested in Raspberry Pi OS Lite trixie and bookworm userlands in CI; not yet verified on Pi hardware. Checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
 | `-Linux-arm64.AppImage` / `-Linux-arm64-UNSIGNED.AppImage` | aarch64 Linux AppImage that bundles its GTK/WebKit libraries; still needs host glibc 2.35+ and FUSE 2 (or `--appimage-extract-and-run`). Checksum, not native signed. 32-bit (armhf) systems are not supported. |
 | `-source.zip` | Exact tagged source archive |
 | `-player-sources.zip` | Both bundled wrapper and supplied hosted HTML, origin config and protocol addendum; not a deploy action |
@@ -96,6 +96,20 @@ runtime all match the named platform. Neither Linux AppImage bundles GStreamer
 (`bundleMediaFramework` is off, as for x64), so video playback relies on host
 plugins such as `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and
 `gstreamer1.0-libav`.
+
+Before publishing, the `Raspberry Pi OS install` jobs download pinned
+Raspberry Pi OS Lite arm64 images (trixie and bookworm, checked by SHA-256),
+enter each root filesystem with `systemd-nspawn` on a native Arm runner, and
+`apt-get install` the final Linux-arm64 DEB with default Recommends. They
+require no unresolved libraries, an installed desktop entry, an H.264 and an
+AAC GStreamer decoder, and a mapped MPD Viewer window with a running WebKit web
+process under Xvfb. The DEB is then removed and the AppImage gets the same
+launch check. Publication requires both jobs. This is userland evidence only:
+there is no Pi kernel (including the Pi 5 16K-page kernel), GPU, hardware
+decoding, Wayland session or Twitch sign-in. CI runs the same jobs on the
+`Linux-arm64` PR artifact whenever the full suite runs. To move to newer images,
+edit the dated URL and its published `.img.xz.sha256` value in
+`scripts/pi-os-install-test.sh`.
 
 ## CI artifacts are not releases
 
