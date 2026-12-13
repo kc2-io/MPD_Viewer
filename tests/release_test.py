@@ -206,6 +206,50 @@ class ReleaseTests(unittest.TestCase):
   for url in urls:self.assertRegex(url,r'\Ahttps://downloads\.raspberrypi\.com/raspios_(oldstable_)?lite_arm64/images/[^/]+/\d{4}-\d{2}-\d{2}-raspios-(trixie|bookworm)-arm64-lite\.img\.xz\Z')
   for value in hashes:self.assertRegex(value,r'\A[0-9a-f]{64}\Z')
   self.assertIn('sha256sum --check --strict',text);self.assertIn("--proto '=https'",text)
+ def publish_allowed(self,scope,**overrides):
+  text=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  block=text.split(chr(10)+'  publish:'+chr(10),1)[1].split('    runs-on:',1)[0]
+  self.assertIn('needs: [gate, build, windows, macos, macos_alpha, linux, pi_os]',block)
+  expr=' '.join(block.split('if: >-',1)[1].split()).strip()
+  self.assertTrue(expr.startswith('${{') and expr.endswith('}}'));expr=expr[3:-2]
+  self.assertRegex(expr,r"\A[\w\s.'()!=&|-]+\Z")
+  base={'full':dict(macos='success',macos_alpha='skipped',linux='success',pi_os='success'),
+        'multiplatform-alpha':dict(macos='skipped',macos_alpha='success',linux='success',pi_os='success'),
+        'windows-alpha':dict(macos='skipped',macos_alpha='skipped',linux='skipped',pi_os='skipped')}[scope]
+  results=dict(gate='success',build='success',windows='success',**base);results.update(overrides)
+  expr=expr.replace('!cancelled()','True').replace('&&',' and ').replace('||',' or ').replace('needs.gate.outputs.scope',repr(scope))
+  expr=re.sub(r'needs\.(\w+)\.result',lambda m:repr(results[m[1]]),expr)
+  return eval(expr,{'__builtins__':{}},{})
+ def test_publish_requires_raspberry_pi_os_gate_per_scope(self):
+  for scope in ('full','multiplatform-alpha','windows-alpha'):
+   with self.subTest(scope=scope):self.assertTrue(self.publish_allowed(scope))
+  for scope in ('full','multiplatform-alpha'):
+   for result in ('failure','skipped','cancelled'):
+    with self.subTest(scope=scope,pi_os=result):self.assertFalse(self.publish_allowed(scope,pi_os=result))
+  for result in ('success','failure'):
+   with self.subTest(scope='windows-alpha',pi_os=result):self.assertFalse(self.publish_allowed('windows-alpha',pi_os=result))
+ def test_publish_merges_release_artifacts_without_overwrites(self):
+  workflow=(ROOT/'.github/workflows/release.yml').read_text(encoding='utf-8')
+  self.assertNotIn('merge-multiple',workflow);self.assertIn('python scripts/release-tools.py merge-release-artifacts',workflow)
+  download=self.root/'.release-download'
+  for artifact,name in (('release-Linux-arm64','a.deb'),('release-Windows-x64','w.zip')):
+   (download/artifact).mkdir(parents=True);(download/artifact/name).write_bytes(name.encode())
+  r.merge_release_artifacts()
+  final=self.root/'.release-assets/final'
+  self.assertEqual(sorted(p.name for p in final.iterdir()),['a.deb','w.zip']);self.assertEqual((final/'a.deb').read_bytes(),b'a.deb')
+  with self.assertRaisesRegex(ValueError,'start empty'):r.merge_release_artifacts()
+ def test_release_artifact_merge_rejects_duplicates_and_strays(self):
+  download=self.root/'.release-download'
+  for artifact in ('release-Linux-arm64','release-zzz'):
+   (download/artifact).mkdir(parents=True);(download/artifact/'MPD_Viewer-v1-Linux-arm64.deb').write_bytes(artifact.encode())
+  with self.assertRaisesRegex(ValueError,'delivered by both release-Linux-arm64 and release-zzz'):r.merge_release_artifacts()
+  self.assertEqual(list((self.root/'.release-assets/final').iterdir()),[])
+  shutil.rmtree(download);(download/'other').mkdir(parents=True)
+  with self.assertRaisesRegex(ValueError,'Unexpected release download entry'):r.merge_release_artifacts()
+  shutil.rmtree(download);(download/'release-x'/'nested').mkdir(parents=True)
+  with self.assertRaisesRegex(ValueError,'Unexpected entry in release-x'):r.merge_release_artifacts()
+  shutil.rmtree(download);download.mkdir()
+  with self.assertRaisesRegex(ValueError,'No release artifacts'):r.merge_release_artifacts()
  def test_action_ref_resolution_is_from_tag(self):
   with patch.object(pa,'api',return_value={'object':{'type':'commit','sha':'a'*40}}) as get:
    self.assertEqual(pa.resolve('actions/checkout','v7'),'a'*40);get.assert_called_once_with('repos/actions/checkout/git/ref/tags/v7')

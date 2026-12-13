@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Runs as root inside the Raspberry Pi OS container that
-# scripts/pi-os-install-test.sh starts. Packages are read from /mnt/pkg.
+# Runs as (namespaced) root inside a fresh Raspberry Pi OS container started by
+# scripts/pi-os-install-test.sh. Packages and the sample are read from /mnt/pkg.
+#   deb       install the DEB with apt, check it, decode, launch, remove it
+#   appimage  without WebKitGTK installed, decode and launch the AppImage
 set -euo pipefail
 
 pkg=/mnt/pkg
@@ -9,14 +11,40 @@ tester=pi-tester
 
 fail() { echo "::error::$*" >&2; exit 1; }
 
-# Inside the private X server: start the app, require a mapped window and a
-# running WebKit web process, and require the app to stay up afterwards.
+# Inside the private X server, as the test user: start the app in its own
+# process group, then require a viewable MPD Viewer window and a WebKit web
+# process descended from this launch, both still present ten seconds later.
 if [[ "${1:-}" == --session ]]; then
   shift
   log="$HOME/app.log"
+  # Job control gives the background launch its own process group (PGID = PID).
+  set -m
   "$@" >"$log" 2>&1 &
   pid=$!
-  show_log() { echo "--- application output (last 60 lines) ---"; tail -n 60 "$log" || true; }
+  set +m
+  show_log() { echo '--- application output (last 60 lines) ---'; tail -n 60 "$log" || true; }
+  window_id() { xwininfo -root -tree 2>/dev/null | awk '/"MPD Viewer/ { print $1; exit }'; }
+  viewable() { xwininfo -id "$1" 2>/dev/null | grep -q 'Map State: IsViewable'; }
+  descendants() {
+    local child
+    for child in $(pgrep -P "$1" || true); do echo "$child"; descendants "$child"; done
+  }
+  web_process() {
+    local p
+    for p in $(descendants "$pid"); do
+      if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q WebKitWebProcess \
+        || grep -qs '^WebKitWebProces' "/proc/$p/comm"; then
+        return 0
+      fi
+    done
+    return 1
+  }
+  stop_app() {
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    for _ in $(seq 15); do pgrep -g "$pid" >/dev/null || return 0; sleep 1; done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+  }
+  trap stop_app EXIT
   window=''
   for _ in $(seq 90); do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -24,35 +52,80 @@ if [[ "${1:-}" == --session ]]; then
       show_log
       fail "application exited with status $rc before showing a window"
     fi
-    windows=$(xwininfo -root -tree 2>/dev/null || true)
-    if grep -q 'MPD Viewer' <<<"$windows"; then window=1; break; fi
+    window=$(window_id)
+    if [[ -n "$window" ]] && viewable "$window"; then break; fi
+    window=''
     sleep 1
   done
-  [[ -n "$window" ]] || { show_log; fail 'no MPD Viewer window within 90 seconds'; }
+  [[ -n "$window" ]] || { show_log; fail 'no viewable MPD Viewer window within 90 seconds'; }
   sleep 10
   kill -0 "$pid" 2>/dev/null || { show_log; fail 'application exited after showing its window'; }
-  pgrep -u "$(id -u)" -f WebKitWebProcess >/dev/null || { show_log; fail 'no WebKitWebProcess is running'; }
-  windows=$(xwininfo -root -tree)
-  grep 'MPD Viewer' <<<"$windows"
-  kill -TERM "$pid"
-  wait "$pid" || true
+  viewable "$window" || { show_log; fail "window $window is no longer viewable"; }
+  web_process || { show_log; fail 'no WebKitWebProcess descends from this launch'; }
+  xwininfo -id "$window" | grep -E 'xwininfo:|Map State'
+  stop_app
+  trap - EXIT
   show_log
   exit 0
 fi
 
+as_tester() {
+  local uid; uid=$(id -u "$tester")
+  runuser -u "$tester" -- env -i HOME="/home/$tester" USER="$tester" LOGNAME="$tester" \
+    PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
+    APPIMAGE_EXTRACT_AND_RUN=1 "$@"
+}
+
+new_tester() {
+  if id "$tester" >/dev/null 2>&1; then
+    pkill -KILL -u "$tester" || true
+    userdel --remove "$tester"
+  fi
+  useradd --create-home --shell /bin/bash "$tester"
+  local uid; uid=$(id -u "$tester")
+  rm -rf "/run/user/$uid"
+  install -d -m 0700 -o "$tester" -g "$tester" "/run/user/$uid"
+}
+
 smoke() {
   local label=$1; shift
   echo "::group::Launch smoke test: $label"
-  local uid; uid=$(id -u "$tester")
-  install -d -m 0700 -o "$tester" -g "$tester" "/run/user/$uid"
-  runuser -u "$tester" -- env -i HOME="/home/$tester" USER="$tester" LOGNAME="$tester" \
-    PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
-    APPIMAGE_EXTRACT_AND_RUN=1 \
-    dbus-run-session -- xvfb-run --auto-servernum \
-      --server-args='-screen 0 1280x800x24 -nolisten tcp' \
-      bash "$pkg/pi-os-checks.sh" --session "$@"
+  new_tester
+  as_tester dbus-run-session -- xvfb-run --auto-servernum \
+    --server-args='-screen 0 1280x800x24 -nolisten tcp' \
+    bash "$pkg/pi-os-checks.sh" --session "$@"
+  pkill -KILL -u "$tester" || true
   echo '::endgroup::'
 }
+
+# Decode the sample's H.264 video and AAC audio with whatever decoders
+# GStreamer selects, as the unprivileged user with a fresh plugin registry.
+decode() {
+  local kind=$1 pad=$2 caps=$3
+  new_tester
+  as_tester gst-launch-1.0 -q filesrc location="$pkg/sample.mp4" ! qtdemux name=d \
+    "d.$pad" ! queue ! decodebin ! "$caps" ! fakesink \
+    || fail "GStreamer could not decode $kind"
+  echo "Decoded $kind with the installed GStreamer plugins."
+}
+
+installed() { dpkg-query --show --showformat='${Package}\n' | sort; }
+
+# Harness tooling is installed after the package checks, and what it adds is
+# printed so it is visible when it overlaps with the application's needs.
+install_harness() {
+  local before; before=$(installed)
+  echo '::group::Install test tooling'
+  apt-get install -y --no-install-recommends gstreamer1.0-tools xvfb xauth x11-utils dbus procps
+  echo '::endgroup::'
+  echo 'Packages added by the test tooling:'
+  comm -13 <(echo "$before") <(installed) | sed 's/^/  /'
+}
+
+webkit_installed() { dpkg-query --show --showformat='${Status}' libwebkit2gtk-4.1-0 2>/dev/null | grep -q 'install ok installed'; }
+
+mode=${1:-}
+[[ "$mode" == deb || "$mode" == appimage ]] || fail "usage: pi-os-checks.sh <deb|appimage>"
 
 . /etc/os-release
 arch=$(dpkg --print-architecture)
@@ -64,47 +137,50 @@ grep -rqs 'archive.raspberrypi' /etc/apt/sources.list /etc/apt/sources.list.d \
 # Package scripts must not try to start services in the container.
 printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
 chmod 0755 /usr/sbin/policy-rc.d
-
-name=$(dpkg-deb --field "$pkg/app.deb" Package)
-echo "::group::apt-get install the DEB ($name) with default Recommends"
 apt-get update
-apt-get install -y "$pkg/app.deb"
-echo '::endgroup::'
-dpkg-query --show "$name"
-[[ -x "$launcher" ]] || fail "$launcher was not installed"
-missing=$(ldd "$launcher" | grep 'not found' || true)
-[[ -z "$missing" ]] || fail "unresolved libraries: $missing"
-grep -ls "Exec=mpd-tabber" /usr/share/applications/*.desktop || fail 'no desktop entry launches mpd-tabber'
-echo 'Installed runtime versions:'
-dpkg-query --show --showformat='  ${Package} ${Version}\n' \
-  libwebkit2gtk-4.1-0 libgtk-3-0t64 libgtk-3-0 libgstreamer1.0-0 \
-  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav 2>/dev/null || true
 
-# Test tooling is installed only after the dependency checks above, so it
-# cannot satisfy a dependency that the DEB itself failed to bring in.
-echo '::group::Install test tooling'
-apt-get install -y --no-install-recommends gstreamer1.0-tools xvfb xauth x11-utils dbus procps
-echo '::endgroup::'
+if [[ "$mode" == deb ]]; then
+  name=$(dpkg-deb --field "$pkg/app.deb" Package)
+  echo "::group::apt-get install the DEB ($name) with default Recommends"
+  apt-get install -y "$pkg/app.deb"
+  echo '::endgroup::'
+  dpkg-query --show "$name"
+  [[ -x "$launcher" ]] || fail "$launcher was not installed"
+  libraries=$(ldd "$launcher") || fail "ldd failed on $launcher"
+  missing=$(grep 'not found' <<<"$libraries" || true)
+  [[ -z "$missing" ]] || fail "unresolved libraries: $missing"
+  grep -ls 'Exec=mpd-tabber' /usr/share/applications/*.desktop || fail 'no desktop entry launches mpd-tabber'
+  echo 'Installed runtime versions:'
+  dpkg-query --show --showformat='  ${Package} ${Version}\n' \
+    libwebkit2gtk-4.1-0 libgtk-3-0t64 libgtk-3-0 libgstreamer1.0-0 \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav 2>/dev/null || true
 
-# Twitch streams are H.264 video with AAC audio, decoded by host GStreamer.
-require_decoder() {
-  local kind=$1; shift
-  local element
-  for element in "$@"; do
-    if gst-inspect-1.0 --exists "$element"; then echo "$kind decoder: $element"; return 0; fi
-  done
-  fail "no $kind decoder is installed (looked for: $*)"
-}
-require_decoder H.264 avdec_h264 openh264dec v4l2slh264dec v4l2h264dec
-require_decoder AAC avdec_aac fdkaacdec faad
+  install_harness
+  decode H.264 video_0 video/x-raw
+  decode AAC audio_0 audio/x-raw
+  smoke DEB "$launcher"
 
-useradd --create-home --shell /bin/bash "$tester"
-smoke DEB "$launcher"
-
-echo "::group::Remove the DEB ($name)"
-apt-get remove -y "$name"
-echo '::endgroup::'
-[[ ! -e "$launcher" ]] || fail "$launcher remains after removing $name"
-
-smoke AppImage "$pkg/app.AppImage"
-echo "Raspberry Pi OS ($VERSION_CODENAME) install test passed."
+  echo "::group::Remove the DEB ($name)"
+  apt-get remove -y "$name"
+  echo '::endgroup::'
+  [[ ! -e "$launcher" ]] || fail "$launcher remains after removing $name"
+  if dpkg-query --show --showformat='${Status}' "$name" 2>/dev/null | grep -q 'install ok installed'; then
+    fail "$name is still installed"
+  fi
+else
+  # A Raspberry Pi OS desktop already has GTK 3; GStreamer plugins are the
+  # AppImage's documented host prerequisite. WebKitGTK must come from the
+  # AppImage itself, so it must not be installed here.
+  gtk=libgtk-3-0t64
+  apt-cache show "$gtk" >/dev/null 2>&1 || gtk=libgtk-3-0
+  echo '::group::Install AppImage host prerequisites'
+  apt-get install -y "$gtk" gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad gstreamer1.0-libav
+  echo '::endgroup::'
+  install_harness
+  ! webkit_installed || fail 'libwebkit2gtk-4.1-0 is installed; the AppImage test would not prove it bundles WebKit'
+  decode H.264 video_0 video/x-raw
+  decode AAC audio_0 audio/x-raw
+  smoke AppImage "$pkg/app.AppImage"
+fi
+echo "Raspberry Pi OS ($VERSION_CODENAME) $mode checks passed."

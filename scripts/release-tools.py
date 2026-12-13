@@ -338,6 +338,32 @@ def live_commit(repo: str, tag: str) -> str:
     raise ValueError("Too many annotated tag indirections.")
 
 
+def merge_release_artifacts() -> None:
+    """Flatten per-job release artifacts, refusing a file name delivered twice.
+
+    download-artifact's merge-multiple silently lets a later artifact overwrite an
+    earlier file of the same name; publish would then hash whichever bytes won.
+    """
+    source = ROOT / ".release-download"
+    out = final_dir()
+    if any(out.iterdir()):
+        raise ValueError("The final release directory must start empty.")
+    owners: dict[str, Path] = {}
+    for artifact in sorted(source.iterdir()):
+        if artifact.is_symlink() or not artifact.is_dir() or not artifact.name.startswith("release-"):
+            raise ValueError(f"Unexpected release download entry: {artifact.name}")
+        for item in sorted(artifact.iterdir()):
+            if item.is_symlink() or not item.is_file():
+                raise ValueError(f"Unexpected entry in {artifact.name}: {item.name}")
+            if item.name in owners:
+                raise ValueError(f"{item.name} was delivered by both {owners[item.name].parent.name} and {artifact.name}.")
+            owners[item.name] = item
+    if not owners:
+        raise ValueError("No release artifacts were downloaded.")
+    for name, item in owners.items():
+        shutil.copyfile(item, out / name)
+
+
 def publish() -> None:
     v = env_version()
     tag = os.environ["RELEASE_TAG"]
@@ -472,7 +498,7 @@ def publish() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=["check-version", "require-lock", "pin-rust", "gate", "require-env",
-                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "publish"])
+                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "merge-release-artifacts", "publish"])
     p.add_argument("names", nargs="*")
     p.add_argument("--platform")
     a = p.parse_args()

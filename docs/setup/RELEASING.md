@@ -98,18 +98,26 @@ plugins such as `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and
 `gstreamer1.0-libav`.
 
 Before publishing, the `Raspberry Pi OS install` jobs download pinned
-Raspberry Pi OS Lite arm64 images (trixie and bookworm, checked by SHA-256),
-enter each root filesystem with `systemd-nspawn` on a native Arm runner, and
-`apt-get install` the final Linux-arm64 DEB with default Recommends. They
-require no unresolved libraries, an installed desktop entry, an H.264 and an
-AAC GStreamer decoder, and a mapped MPD Viewer window with a running WebKit web
-process under Xvfb. The DEB is then removed and the AppImage gets the same
-launch check. Publication requires both jobs. This is userland evidence only:
+Raspberry Pi OS Lite arm64 images (trixie and bookworm, checked by SHA-256) on
+a native Arm runner and enter fresh copies of each root filesystem with
+`systemd-nspawn`, in a private user namespace so guest packages cannot reach the
+runner. In one copy they `apt-get install` the final Linux-arm64 DEB with
+default Recommends and require no unresolved libraries, a desktop entry, real
+GStreamer decoding of an H.264/AAC sample, a viewable MPD Viewer window with a
+WebKit web process from that launch under Xvfb, and clean removal. In a second
+copy, with only GTK 3 and the GStreamer plugins added and WebKitGTK absent, the
+AppImage must decode the sample and pass the same launch check. Publication of
+the `full` and `multiplatform-alpha` scopes requires both jobs to succeed;
+`windows-alpha` requires them to be skipped. This is userland evidence only:
 there is no Pi kernel (including the Pi 5 16K-page kernel), GPU, hardware
 decoding, Wayland session or Twitch sign-in. CI runs the same jobs on the
 `Linux-arm64` PR artifact whenever the full suite runs. To move to newer images,
 edit the dated URL and its published `.img.xz.sha256` value in
 `scripts/pi-os-install-test.sh`.
+
+The publish job downloads each `release-*` artifact into its own directory and
+refuses to continue if two artifacts deliver the same file name, so one job's
+artifact cannot silently replace another's asset.
 
 ## CI artifacts are not releases
 
