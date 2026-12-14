@@ -57,6 +57,7 @@ try:
         page.evaluate('() => {'+helpers+'\n'+app+'\n}')
         page.wait_for_selector('.favorite')
         check('Manager renders four ranked favorites',page.locator('.favorite').count()==4)
+        check('Header shows the native release version and no POC label',page.locator('#app-version').inner_text()=='v0.0.0-test.1' and not re.search(r'\bPOC\b|proof of concept',page.locator('body').inner_text(),re.I))
         check('Public Client ID has no editable field',page.locator('#client-id').count()==0)
         check('Manager renders three player cards',page.locator('.player-card').count()==3)
         check('Playback summary card is removed',page.locator('#playing-heading').count()==0)

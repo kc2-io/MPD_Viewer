@@ -29,13 +29,15 @@ struct ManagerView {
     #[serde(flatten)]
     view: View,
     stream_monitors: Vec<monitor::MonitorOption>,
+    app_version: String,
 }
 
 #[tauri::command]
 fn get_state(window: Webview, state: State<'_, Handle>) -> Result<ManagerView, String> {
     if window.label() != "main" { return Err("Manager command denied.".into()); }
     let view = state.view.borrow().clone();
-    Ok(ManagerView { view, stream_monitors: monitor::options(&window.window()) })
+    let app_version = window.app_handle().package_info().version.to_string();
+    Ok(ManagerView { view, stream_monitors: monitor::options(&window.window()), app_version })
 }
 
 #[tauri::command]
