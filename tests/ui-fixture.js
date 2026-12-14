@@ -6,7 +6,7 @@
     players:names.slice(1).map((login,i)=>({login,session:i+1,closing:false,state:'playing',report_age_seconds:0,visible:true,volume:.25,muted:false,window_muted:null,window_mute_override:null})),
     connected_as:null,auth_pending:false,user_code:null,last_check_seconds:12,polling:false,next_check_seconds:18,
     viewer:{backend:'bundled-demo',telemetry:true,media_controls:true,window_mute_controls:false,twitch_channel_page:false},
-    player_origin:'http://localhost:49152/index.html',error:null,events:['+12s  Opened delta_demo (session 3).','+12s  Opened charlie_demo (session 2).','+12s  Opened bravo_demo (session 1).','+11s  Monitoring started.','+0s  Demo loaded.']};
+    player_origin:'http://localhost:49152/index.html',app_version:'0.0.0-test.1',error:null,events:['+12s  Opened delta_demo (session 3).','+12s  Opened charlie_demo (session 2).','+12s  Opened bravo_demo (session 1).','+11s  Monitoring started.','+0s  Demo loaded.']};
   window.__fixture=s;window.__actions=[];
   window.__TAURI__={core:{invoke:async(command,args)=>{
     if(command==='get_state')return structuredClone(s);

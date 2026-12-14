@@ -37,10 +37,10 @@ impl Settings {
             return Err("Choose a supported preferred video quality.".into());
         }
         if self.schema != 1 { return Err("Unsupported settings version.".into()); }
-        if self.limit == 0 || self.limit > 1000 { return Err("Set a tab limit between 1 and 1000 (POC safety bound).".into()); }
+        if self.limit == 0 || self.limit > 1000 { return Err("Set a tab limit between 1 and 1000 (safety bound).".into()); }
         if !(1..=60).contains(&self.rescan_minutes) { return Err("Set a live-status rescan interval between 1 and 60 whole minutes.".into()); }
         if self.volume > 100 { return Err("Volume must be 0–100%.".into()); }
-        if self.favorites.len() > MAX_FAVORITES { return Err("POC supports at most 2000 saved favorites.".into()); }
+        if self.favorites.len() > MAX_FAVORITES { return Err("At most 2000 saved favorites are supported.".into()); }
         let mut seen = std::collections::HashSet::new();
         for f in &self.favorites {
             if f.watch_minutes.is_some_and(|m| !(1..=1440).contains(&m)) { return Err("Timer must be 1–1440 whole minutes or Always.".into()); }
