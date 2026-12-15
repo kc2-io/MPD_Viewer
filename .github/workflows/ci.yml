@@ -153,7 +153,7 @@ jobs:
     # Raspberry Pi OS userlands. Not Pi hardware, kernel, GPU, or Wayland evidence.
     name: Raspberry Pi OS install (${{ matrix.release }})
     needs: [impact, native]
-    if: ${{ !cancelled() && !(needs.impact.result == 'success' && needs.impact.outputs.full == 'false') }}
+    if: ${{ !cancelled() && needs.native.result != 'skipped' && !(needs.impact.result == 'success' && needs.impact.outputs.full == 'false') }}
     strategy:
       fail-fast: false
       matrix:

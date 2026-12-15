@@ -58,14 +58,24 @@ cleanup() {
     fi
     if mountpoint -q "${mounts[i]}"; then busy=1; echo "::error::${mounts[i]} is still mounted" >&2; fi
   done
-  for loop in "${loops[@]}"; do sudo losetup --detach "$loop" || echo "::warning::could not detach $loop" >&2; done
+  for loop in "${loops[@]}"; do
+    if ! sudo losetup --detach "$loop"; then
+      echo "::error::could not detach $loop" >&2
+      status=1
+    fi
+  done
   if [[ -n "$userns_previous" ]] \
     && ! sudo sysctl -q -w "kernel.apparmor_restrict_unprivileged_userns=$userns_previous"; then
     echo "::error::could not restore apparmor_restrict_unprivileged_userns=$userns_previous" >&2
     status=1
   fi
   # Never recurse into a guest filesystem that failed to unmount.
-  if [[ -z "$busy" ]]; then sudo rm -rf --one-file-system "$work"; else status=1; fi
+  if [[ -n "$busy" ]]; then
+    status=1
+  elif ! sudo rm -rf --one-file-system "$work"; then
+    echo "::error::could not remove $work" >&2
+    status=1
+  fi
   exit "$status"
 }
 trap cleanup EXIT

@@ -161,6 +161,23 @@ install_harness() {
 
 webkit_installed() { dpkg-query --show --showformat='${Status}' libwebkit2gtk-4.1-0 2>/dev/null | grep -q 'install ok installed'; }
 
+# Match the main launcher only, ignoring TryExec and desktop actions.
+desktop_launches_viewer() {
+  local command
+  command=$(awk '
+    /^\[/ { main = ($0 == "[Desktop Entry]") }
+    main && /^Exec[[:blank:]]*=/ {
+      sub(/^Exec[[:blank:]]*=[[:blank:]]*/, "")
+      print $1
+    }
+  ' "$1") || return 1
+  case "$command" in
+    "$launcher"|\""$launcher"\") return 0 ;;
+    mpd-tabber|'"mpd-tabber"') [[ $(type -P mpd-tabber) == "$launcher" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 mode=${1:-}
 [[ "$mode" == deb || "$mode" == appimage ]] || fail "usage: pi-os-checks.sh <deb|appimage>"
 
@@ -186,7 +203,16 @@ if [[ "$mode" == deb ]]; then
   libraries=$(ldd "$launcher") || fail "ldd failed on $launcher"
   missing=$(grep 'not found' <<<"$libraries" || true)
   [[ -z "$missing" ]] || fail "unresolved libraries: $missing"
-  grep -ls 'Exec=mpd-tabber' /usr/share/applications/*.desktop || fail 'no desktop entry launches mpd-tabber'
+  files=$(dpkg-query --listfiles "$name")
+  desktop=''
+  while IFS= read -r file; do
+    if [[ "$file" == /usr/share/applications/*.desktop ]] && desktop_launches_viewer "$file"; then
+      desktop=$file
+      break
+    fi
+  done <<<"$files"
+  [[ -n "$desktop" ]] || fail "no desktop entry from $name launches $launcher"
+  echo "Verified desktop entry: $desktop"
   echo 'Installed runtime versions:'
   dpkg-query --show --showformat='  ${Package} ${Version}\n' \
     libwebkit2gtk-4.1-0 libgtk-3-0t64 libgtk-3-0 libgstreamer1.0-0 \

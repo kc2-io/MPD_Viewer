@@ -324,6 +324,7 @@ class ReleaseTests(unittest.TestCase):
  def test_ci_raspberry_pi_os_jobs_use_native_artifact_id(self):
   jobs=self.workflow_jobs('ci.yml')
   self.assertIn("      Linux_arm64: ${{ matrix.platform == 'Linux-arm64' && steps.upload.outputs.artifact-id || '' }}",jobs['native'])
+  self.assertIn("needs.native.result != 'skipped'",jobs['pi_os'])
   self.assertIn('        id: upload'+chr(10),jobs['native'])
   self.assertIn('artifact-ids: ${{ needs.native.outputs.Linux_arm64 }}',jobs['pi_os']);self.assertNotIn('name: MPD_Viewer-',jobs['pi_os'])
  def test_action_ref_resolution_is_from_tag(self):
