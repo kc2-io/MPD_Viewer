@@ -65,8 +65,8 @@ Do not run `just tag-release-push` after `just tag-release`; the helper rejects
 an existing tag rather than moving it. The helper never edits versions, moves
 tags, creates a repository, or enables release flags.
 
-4. GitHub validates the approved repository identity and visibility, tag form/version/annotation, main ancestry and pins. Source checks and all four native builds run without signing secrets.
-5. Approve the narrowly scoped environments when supported/configured. Windows signs/verifies. In full scope macOS signs/notarizes/staples both architectures; in the manual-test alpha scope it bundles explicitly unsigned/unnotarized apps without Apple credentials. Linux creates checksum-covered native packages.
+4. GitHub validates the approved repository identity and visibility, tag form/version/annotation, main ancestry and pins. Source checks and all five native builds (Linux arm64 on a native Arm runner) run without signing secrets.
+5. Approve the narrowly scoped environments when supported/configured. Windows signs/verifies. In full scope macOS signs/notarizes/staples both architectures; in the manual-test alpha scope it bundles explicitly unsigned/unnotarized apps without Apple credentials. Linux creates checksum-covered native packages for x64 and arm64.
 6. Publication requires the complete matrix. It checks the exact file set, creates a draft, uploads all assets, downloads and hashes them, rechecks remote identity/visibility/tag, then publishes the verified draft. A failed verification leaves the draft unpublished. It does not overwrite an existing release, even an existing draft.
 7. Download release assets from the public release; verify hashes, Windows publisher/timestamp, expected macOS Gatekeeper behavior for the declared trust state, Linux package installation and actual playback/lifecycle on representative machines. Record real outcomes separately from CI compilation.
 
@@ -81,16 +81,64 @@ For example `v0.1.0-rc.1`:
 | `-macOS-x64.dmg` / `-macOS-x64-UNSIGNED.zip` | Full scope: signed/notarized/stapled Intel DMG. Manual-test alpha: unsigned, unnotarized app ZIP. |
 | `-Linux-x64.deb` / `-Linux-x64-UNSIGNED.deb` | Debian-family package; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
 | `-Linux-x64.AppImage` / `-Linux-x64-UNSIGNED.AppImage` | Linux AppImage; checksum, not native signed. Manual-test alpha uses the explicit `UNSIGNED` name. |
+| `-Linux-arm64.deb` / `-Linux-arm64-UNSIGNED.deb` | Debian-family aarch64 package intended for 64-bit Raspberry Pi OS and similar. Publication requires it to pass the Raspberry Pi OS Lite trixie and bookworm install and launch jobs described below; not yet verified on Pi hardware. Checksum, not native signed. Built on `ubuntu-22.04-arm`, so it needs glibc 2.35 or newer. |
+| `-Linux-arm64.AppImage` / `-Linux-arm64-UNSIGNED.AppImage` | aarch64 Linux AppImage that bundles its GTK/WebKit libraries; still needs host glibc 2.35+ and FUSE 2 (or `--appimage-extract-and-run`). Checksum, not native signed. 32-bit (armhf) systems are not supported. |
 | `-source.zip` | Exact tagged source archive |
 | `-player-sources.zip` | Both bundled wrapper and supplied hosted HTML, origin config and protocol addendum; not a deploy action |
 | `BUILD-METADATA.json` | Repository, tag, commit, run identity, Cargo.lock hash and binary/source hashes |
 | `SHA256SUMS.txt` | Hashes of final distributed artifacts and metadata |
 
-The first seven names begin `MPD_Viewer-v<version>`. The example version is illustrative. Source archives are generated from the same tagged Git tree; no untracked local audit files or signing keys are included.
+The first nine names begin `MPD_Viewer-v<version>`. The example version is illustrative. Source archives are generated from the same tagged Git tree; no untracked local audit files or signing keys are included.
+
+Linux packaging refuses to stage or release a DEB/AppImage unless the tested
+binary, the DEB `Architecture` field and `usr/bin` executables, and the AppImage
+runtime all match the named platform. Neither Linux AppImage bundles GStreamer
+(`bundleMediaFramework` is off, as for x64), so video playback relies on host
+plugins such as `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and
+`gstreamer1.0-libav`.
+
+Before publishing, the `Raspberry Pi OS install` jobs download pinned
+Raspberry Pi OS Lite arm64 images (trixie and bookworm, checked by SHA-256) on
+a native Arm runner and enter fresh copies of each root filesystem with
+`systemd-nspawn`. The guest has a private user namespace (its root is an
+unprivileged host UID) and its own PID namespace, but shares the runner's
+kernel and network.
+
+- DEB copy: `apt-get install` the final Linux-arm64 DEB with default
+  Recommends, then require no unresolved libraries and a desktop entry.
+- AppImage copy: install only GTK 3 and the GStreamer plugins, and require
+  that WebKitGTK is absent, so WebKit must come from the AppImage.
+- In both copies, test tooling (Xvfb, D-Bus, X11 utilities, GStreamer tools)
+  is added after the package checks and listed in the log. The guest's system
+  `gst-launch-1.0` must decode an H.264/AAC sample as an unprivileged user.
+  Separately, the app must show a viewable MPD Viewer window under Xvfb with
+  a WebKit web process from that launch, and the app, window and web process
+  must all stay up for ten more seconds. The DEB must then uninstall cleanly.
+- The AppImage's bundled WebKit may run its web process without the
+  bubblewrap sandbox, so its launch check is not evidence of a sandboxed
+  launch.
+
+Publication of the `full` and `multiplatform-alpha` scopes requires both jobs
+to succeed; `windows-alpha` requires them to be skipped. This is userland
+evidence only: there is no Pi kernel (including the Pi 5 16K-page kernel), GPU,
+hardware decoding, Wayland session or Twitch sign-in. CI runs the same jobs on
+the `Linux-arm64` PR artifact whenever the full suite runs. To move to newer
+images, edit the dated URL and its published `.img.xz.sha256` value in
+`scripts/pi-os-install-test.sh`.
+
+In the release workflow every packaging job, one per platform, reports the
+immutable ID of the artifact it uploaded; in CI, `Native (Linux-arm64)` reports
+its artifact ID. The Pi OS jobs test, and the release publish job downloads,
+artifacts only by those IDs, never by name, so an artifact deleted and
+re-uploaded later in the run can be neither tested nor published. Publish
+requires exactly the IDs its scope needs, and each Raspberry Pi OS leg must
+report that it tested the same Linux-arm64 artifact ID that publish downloads;
+the aggregate matrix result alone is not trusted. Publish downloads each
+artifact into its own directory and refuses a file name delivered twice.
 
 ## CI artifacts are not releases
 
-PR artifacts use `MPD_Viewer-<platform>-pr<N>-UNSIGNED`; main artifacts use the commit instead of pr<N>. They are seven-day diagnostic binary ZIPs, not a signed macOS app, Linux installer, or release. Internal native transfers are retained one day; the release pipeline uses only artifacts from its own run. GitHub release assets remain attached to the public release. Source and diagnostic artifacts are now publicly accessible.
+PR artifacts use `MPD_Viewer-<platform>-pr<N>-UNSIGNED`; main artifacts use the commit instead of pr<N>. They are seven-day diagnostic binary ZIPs, not a signed macOS app, Linux installer, or release. The `Linux-arm64` artifact also carries `UNSIGNED` DEB and AppImage packages bundled from the same tested binary for manual Raspberry Pi testing; they are not release assets. Internal native transfers are retained one day; the release pipeline uses only artifacts from its own run. GitHub release assets remain attached to the public release. Source and diagnostic artifacts are now publicly accessible.
 
 ## Recovery
 

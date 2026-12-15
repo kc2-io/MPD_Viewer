@@ -72,11 +72,17 @@ action-pin changes, and missing/failed classifier output all select the full
 suite. Scheduled and manually dispatched Desktop E2E runs always select full
 execution.
 
-In lightweight mode, the four required Native check names each run a small
+In lightweight mode, each Native check name (the four required ones and
+`Native (Linux-arm64)`) runs a small
 Ubuntu job that reports native compilation as not applicable and publishes no
 binary. Desktop E2E runs one `GUI (Not-required)` decision job and produces no
 GUI evidence. These are explicit successful applicability decisions, not claims
 that native or GUI tests ran.
+
+The `Raspberry Pi OS install (trixie|bookworm)` jobs are skipped in lightweight
+mode. In full mode they install and launch the `Linux-arm64` DEB and AppImage
+inside pinned Raspberry Pi OS Lite userlands; see `docs/setup/RELEASING.md` for
+what they do and do not prove.
 
 Full pull-request Desktop E2E remains the Windows x64, macOS arm64, and Linux
 x64 fixture matrix. Scheduled runs, opted-in manual runs, and the

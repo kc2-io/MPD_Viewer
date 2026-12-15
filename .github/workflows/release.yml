@@ -49,6 +49,8 @@ jobs:
             platform: macOS-x64
           - os: ubuntu-22.04
             platform: Linux-x64
+          - os: ubuntu-22.04-arm
+            platform: Linux-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
@@ -88,6 +90,8 @@ jobs:
   windows:
     name: Sign and package Windows x64
     needs: [gate, build]
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     runs-on: windows-2025
     environment: release-windows
     permissions:
@@ -158,6 +162,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.gate.outputs.version }}
         run: python scripts/release-tools.py package-windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-Windows-x64
           path: .release-assets/final/*
@@ -175,6 +180,10 @@ jobs:
             platform: macOS-arm64
           - os: macos-15-intel
             platform: macOS-x64
+    # Immutable artifact IDs, one key per matrix leg (empty values never override).
+    outputs:
+      macOS_arm64: ${{ matrix.platform == 'macOS-arm64' && steps.upload.outputs.artifact-id || '' }}
+      macOS_x64: ${{ matrix.platform == 'macOS-x64' && steps.upload.outputs.artifact-id || '' }}
     runs-on: ${{ matrix.os }}
     environment: release-macos
     timeout-minutes: 60
@@ -205,6 +214,7 @@ jobs:
           RELEASE_PLATFORM: ${{ matrix.platform }}
         run: python scripts/sign-macos.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-${{ matrix.platform }}
           path: .release-assets/final/*
@@ -222,6 +232,10 @@ jobs:
             platform: macOS-arm64
           - os: macos-15-intel
             platform: macOS-x64
+    # Immutable artifact IDs, one key per matrix leg (empty values never override).
+    outputs:
+      macOS_arm64: ${{ matrix.platform == 'macOS-arm64' && steps.upload.outputs.artifact-id || '' }}
+      macOS_x64: ${{ matrix.platform == 'macOS-x64' && steps.upload.outputs.artifact-id || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -245,6 +259,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.gate.outputs.version }}
         run: python scripts/release-tools.py package-macos-unsigned --platform "${{ matrix.platform }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-${{ matrix.platform }}
           path: .release-assets/final/*
@@ -252,9 +267,21 @@ jobs:
           retention-days: 7
   linux:
     if: needs.gate.outputs.scope == 'full' || needs.gate.outputs.scope == 'multiplatform-alpha'
-    name: Package Linux x64
+    name: Package ${{ matrix.platform }}
     needs: [gate, build]
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: Linux-x64
+          - os: ubuntu-22.04-arm
+            platform: Linux-arm64
+    # Immutable artifact IDs, one key per matrix leg (empty values never override).
+    outputs:
+      Linux_x64: ${{ matrix.platform == 'Linux-x64' && steps.upload.outputs.artifact-id || '' }}
+      Linux_arm64: ${{ matrix.platform == 'Linux-arm64' && steps.upload.outputs.artifact-id || '' }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -267,7 +294,7 @@ jobs:
       - run: cargo install tauri-cli --version 2.12.6 --locked
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: internal-native-Linux-x64
+          name: internal-native-${{ matrix.platform }}
           path: .release-work
       - run: mkdir -p target/release && tar -xzf .release-work/native.tar.gz -C target/release
       - name: Bundle application, not a bare Linux executable
@@ -277,25 +304,76 @@ jobs:
       - name: Collect Linux packages
         env:
           RELEASE_VERSION: ${{ needs.gate.outputs.version }}
-        run: python scripts/release-tools.py package-linux
+        run: python scripts/release-tools.py package-linux --platform "${{ matrix.platform }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
-          name: release-Linux-x64
+          name: release-${{ matrix.platform }}
           path: .release-assets/final/*
           if-no-files-found: error
           retention-days: 7
+  pi_os:
+    if: needs.gate.outputs.scope == 'full' || needs.gate.outputs.scope == 'multiplatform-alpha'
+    # Release gate: the final Linux-arm64 DEB and AppImage must install and start
+    # inside official Raspberry Pi OS userlands before anything is published.
+    name: Raspberry Pi OS install (${{ matrix.release }})
+    needs: [gate, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [trixie, bookworm]
+    # Per-leg proof of what passed. Publish checks both instead of trusting the
+    # aggregate matrix result, which can read success if a leg never ran.
+    outputs:
+      trixie: ${{ matrix.release == 'trixie' && steps.tested.outputs.artifact-id || '' }}
+      bookworm: ${{ matrix.release == 'bookworm' && steps.tested.outputs.artifact-id || '' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Require the packaging job's immutable Linux-arm64 artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.linux.outputs.Linux_arm64 }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo "::error::missing Linux-arm64 artifact ID"; exit 1; }'
+      # By ID, not name: the gate tests exactly the bytes publish will consume.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}
+          path: .pi-os-packages
+      - name: Install and launch in Raspberry Pi OS (${{ matrix.release }})
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: |
+          shopt -s nullglob
+          debs=(.pi-os-packages/*-Linux-arm64*.deb)
+          appimages=(.pi-os-packages/*-Linux-arm64*.AppImage)
+          if [[ ${#debs[@]} -ne 1 || ${#appimages[@]} -ne 1 ]]; then
+            echo '::error::expected exactly one Linux-arm64 DEB and one AppImage'
+            exit 1
+          fi
+          bash scripts/pi-os-install-test.sh "$RELEASE" "${debs[0]}" "${appimages[0]}"
+      - name: Record the artifact ID this leg tested
+        id: tested
+        env:
+          ARTIFACT_ID: ${{ needs.linux.outputs.Linux_arm64 }}
+        run: echo "artifact-id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
   publish:
     name: Publish GitHub release
-    needs: [gate, build, windows, macos, macos_alpha, linux]
+    needs: [gate, build, windows, macos, macos_alpha, linux, pi_os]
     if: >-
       ${{ !cancelled() && needs.gate.result == 'success' && needs.build.result == 'success' &&
           needs.windows.result == 'success' &&
           ((needs.gate.outputs.scope == 'full' && needs.macos.result == 'success' &&
-            needs.macos_alpha.result == 'skipped' && needs.linux.result == 'success') ||
+            needs.macos_alpha.result == 'skipped' && needs.linux.result == 'success' &&
+            needs.pi_os.result == 'success') ||
            (needs.gate.outputs.scope == 'multiplatform-alpha' && needs.macos.result == 'skipped' &&
-            needs.macos_alpha.result == 'success' && needs.linux.result == 'success') ||
+            needs.macos_alpha.result == 'success' && needs.linux.result == 'success' &&
+            needs.pi_os.result == 'success') ||
            (needs.gate.outputs.scope == 'windows-alpha' && needs.macos.result == 'skipped' &&
-            needs.macos_alpha.result == 'skipped' && needs.linux.result == 'skipped')) }}
+            needs.macos_alpha.result == 'skipped' && needs.linux.result == 'skipped' &&
+            needs.pi_os.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     environment: release-publish
     permissions:
@@ -309,11 +387,45 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      # Download by the immutable IDs the packaging jobs reported, never by name,
+      # so an artifact replaced later in this run cannot be published.
+      - name: Require immutable release artifact IDs for this scope
+        env:
+          RELEASE_SCOPE: ${{ needs.gate.outputs.scope }}
+          ARTIFACT_ID_Windows_x64: ${{ needs.windows.outputs.artifact-id }}
+          ARTIFACT_ID_macOS_arm64: ${{ needs.macos.outputs.macOS_arm64 || needs.macos_alpha.outputs.macOS_arm64 }}
+          ARTIFACT_ID_macOS_x64: ${{ needs.macos.outputs.macOS_x64 || needs.macos_alpha.outputs.macOS_x64 }}
+          ARTIFACT_ID_Linux_x64: ${{ needs.linux.outputs.Linux_x64 }}
+          ARTIFACT_ID_Linux_arm64: ${{ needs.linux.outputs.Linux_arm64 }}
+          PI_OS_TESTED_trixie: ${{ needs.pi_os.outputs.trixie }}
+          PI_OS_TESTED_bookworm: ${{ needs.pi_os.outputs.bookworm }}
+        run: python scripts/release-tools.py require-artifact-ids
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: .release-assets/final
-          merge-multiple: true
+          artifact-ids: ${{ needs.windows.outputs.artifact-id }}
+          path: .release-download/release-Windows-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.gate.outputs.scope != 'windows-alpha'
+        with:
+          artifact-ids: ${{ needs.macos.outputs.macOS_arm64 || needs.macos_alpha.outputs.macOS_arm64 }}
+          path: .release-download/release-macOS-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.gate.outputs.scope != 'windows-alpha'
+        with:
+          artifact-ids: ${{ needs.macos.outputs.macOS_x64 || needs.macos_alpha.outputs.macOS_x64 }}
+          path: .release-download/release-macOS-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.gate.outputs.scope != 'windows-alpha'
+        with:
+          artifact-ids: ${{ needs.linux.outputs.Linux_x64 }}
+          path: .release-download/release-Linux-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.gate.outputs.scope != 'windows-alpha'
+        with:
+          artifact-ids: ${{ needs.linux.outputs.Linux_arm64 }}
+          path: .release-download/release-Linux-arm64
+      - name: Merge release artifacts, refusing duplicate file names
+        run: python scripts/release-tools.py merge-release-artifacts
       - name: Verify exact assets, hash final bytes, publish only a complete release
         env:
           GH_TOKEN: ${{ github.token }}

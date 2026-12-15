@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,17 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+LINUX_PLATFORMS = ("Linux-x64", "Linux-arm64")
+CI_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", *LINUX_PLATFORMS)
+# Debian architecture and ELF e_machine expected for each Linux artifact platform.
+LINUX_ARCH = {"Linux-x64": ("amd64", 0x3E), "Linux-arm64": ("arm64", 0xB7)}
+DEB_LAUNCHER = "usr/bin/mpd-tabber"
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?")
 
 
@@ -159,7 +166,8 @@ def final_dir() -> Path:
 def asset_names(v: str) -> list[str]:
     return [f"MPD_Viewer-v{v}-Windows-x64.zip", f"MPD_Viewer-v{v}-macOS-arm64.dmg",
             f"MPD_Viewer-v{v}-macOS-x64.dmg", f"MPD_Viewer-v{v}-Linux-x64.deb",
-            f"MPD_Viewer-v{v}-Linux-x64.AppImage", f"MPD_Viewer-v{v}-source.zip",
+            f"MPD_Viewer-v{v}-Linux-x64.AppImage", f"MPD_Viewer-v{v}-Linux-arm64.deb",
+            f"MPD_Viewer-v{v}-Linux-arm64.AppImage", f"MPD_Viewer-v{v}-source.zip",
             f"MPD_Viewer-v{v}-player-sources.zip"]
 
 
@@ -169,6 +177,8 @@ def multiplatform_alpha_asset_names(v: str) -> list[str]:
             f"MPD_Viewer-v{v}-macOS-x64-UNSIGNED.zip",
             f"MPD_Viewer-v{v}-Linux-x64-UNSIGNED.deb",
             f"MPD_Viewer-v{v}-Linux-x64-UNSIGNED.AppImage",
+            f"MPD_Viewer-v{v}-Linux-arm64-UNSIGNED.deb",
+            f"MPD_Viewer-v{v}-Linux-arm64-UNSIGNED.AppImage",
             f"MPD_Viewer-v{v}-source.zip",
             f"MPD_Viewer-v{v}-player-sources.zip"]
 
@@ -181,8 +191,7 @@ def env_version() -> str:
 
 
 def stage_ci(platform: str) -> None:
-    allowed = {"Windows-x64", "macOS-arm64", "macOS-x64", "Linux-x64"}
-    if platform not in allowed:
+    if platform not in CI_PLATFORMS:
         raise ValueError("Unexpected platform.")
     ext = ".exe" if platform.startswith("Windows") else ""
     dest = ROOT / ".release-assets/ci"
@@ -198,6 +207,75 @@ def stage_ci(platform: str) -> None:
                    "Twitch/webview authentication and hosted protocol integration remain unverified.\n")
 
 
+def linux_bundle(suffix: str) -> Path:
+    candidates = list((ROOT / "target/release/bundle").rglob("*" + suffix))
+    if len(candidates) != 1 or not candidates[0].is_file():
+        raise ValueError("Expected exactly one Linux package with suffix " + suffix)
+    return candidates[0]
+
+
+def elf_machine(header: bytes, label: str) -> int:
+    if len(header) < 20 or header[:4] != b"\x7fELF" or header[4:6] != b"\x02\x01":
+        raise ValueError(label + " is not a 64-bit little-endian ELF executable.")
+    return int.from_bytes(header[18:20], "little")
+
+
+def read_deb(deb: Path) -> tuple[str, bytes]:
+    """Return the package Architecture field and its filesystem tar stream."""
+    arch = run("dpkg-deb", "--field", str(deb), "Architecture", capture=True)
+    payload = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], check=True,
+                             stdout=subprocess.PIPE).stdout
+    return arch, payload
+
+
+def verified_linux_packages(platform: str) -> dict[str, Path]:
+    """Refuse packages whose binaries or metadata do not match the named platform.
+
+    This guards against mislabeling by the trusted, pinned build tooling (wrong
+    runner, wrong or stale bundle picked up). It is not an adversarial archive
+    validator: anything able to craft the DEB inside the build job already
+    controls the binary it contains.
+    """
+    if platform not in LINUX_PLATFORMS:
+        raise ValueError("Unexpected Linux platform.")
+    deb_arch, machine = LINUX_ARCH[platform]
+    exe = ROOT / "target/release/mpd-tabber"
+    if not exe.is_file():
+        raise ValueError("Expected tested Linux binary was not found.")
+    with exe.open("rb") as f:
+        if elf_machine(f.read(20), "Tested binary") != machine:
+            raise ValueError("Tested binary architecture does not match " + platform)
+    packages = {suffix: linux_bundle(suffix) for suffix in (".deb", ".AppImage")}
+    arch, payload = read_deb(packages[".deb"])
+    if arch != deb_arch:
+        raise ValueError("DEB architecture " + repr(arch) + " does not match " + platform)
+    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+        # The launcher must be the only usr/bin entry and a real executable file:
+        # a symlink or hard link could point the launcher at another architecture.
+        entries = [m for m in tar.getmembers()
+                   if not m.isdir() and m.name.removeprefix("./").startswith("usr/bin/")]
+        launcher = DEB_LAUNCHER
+        if [m.name.removeprefix("./") for m in entries] != [launcher]:
+            raise ValueError("DEB usr/bin must contain only " + launcher)
+        member = entries[0]
+        if not member.isreg() or not member.mode & 0o111:
+            raise ValueError("DEB " + launcher + " must be a regular executable file, not a link.")
+        if elf_machine(tar.extractfile(member).read(20), "DEB " + launcher) != machine:
+            raise ValueError("DEB executable architecture does not match " + platform)
+    with packages[".AppImage"].open("rb") as f:
+        if elf_machine(f.read(20), "AppImage runtime") != machine:
+            raise ValueError("AppImage runtime architecture does not match " + platform)
+    return packages
+
+
+def stage_ci_linux_packages(platform: str) -> None:
+    packages = verified_linux_packages(platform)
+    dest = ROOT / ".release-assets/ci"
+    dest.mkdir(parents=True, exist_ok=True)
+    for suffix, package in packages.items():
+        shutil.copy2(package, dest / ("MPD_Viewer-" + platform + "-UNSIGNED" + suffix))
+
+
 def package_windows() -> None:
     v = env_version()
     exe = ROOT / ".release-work/windows/mpd-tabber.exe"
@@ -211,7 +289,9 @@ def package_windows() -> None:
                    "POC: see release notes for current hosted-player and runtime limitations.\n")
 
 
-def package_linux() -> None:
+def package_linux(platform: str) -> None:
+    if platform not in LINUX_PLATFORMS:
+        raise ValueError("Unexpected Linux platform.")
     v = env_version()
     scope = release_scope(v)
     if scope == "full":
@@ -220,12 +300,14 @@ def package_linux() -> None:
         names = multiplatform_alpha_asset_names(v)
     else:
         raise ValueError("Linux release packages are not permitted by the committed scope.")
-    bundle = ROOT / "target/release/bundle"
-    for suffix, name in [(".deb", names[3]), (".AppImage", names[4])]:
-        candidates = list(bundle.rglob("*" + suffix))
-        if len(candidates) != 1 or not candidates[0].is_file():
-            raise ValueError("Expected exactly one Linux package with suffix " + suffix)
-        shutil.copy2(candidates[0], final_dir() / name)
+    targets = {}
+    for suffix in (".deb", ".AppImage"):
+        matches = [name for name in names if name.endswith((f"-{platform}{suffix}", f"-{platform}-UNSIGNED{suffix}"))]
+        if len(matches) != 1:
+            raise ValueError("Release asset names do not identify one " + platform + suffix)
+        targets[suffix] = matches[0]
+    for suffix, package in verified_linux_packages(platform).items():
+        shutil.copy2(package, final_dir() / targets[suffix])
 
 
 def package_macos_unsigned(platform: str) -> None:
@@ -254,6 +336,69 @@ def live_commit(repo: str, tag: str) -> str:
             raise ValueError("Unexpected release tag target.")
         obj = gh_json("api", f"repos/{repo}/git/tags/{obj['sha']}")["object"]
     raise ValueError("Too many annotated tag indirections.")
+
+
+RELEASE_ARTIFACT_PLATFORMS = ("Windows-x64", "macOS-arm64", "macOS-x64", "Linux-x64", "Linux-arm64")
+PI_OS_RELEASES = ("trixie", "bookworm")
+
+
+def require_artifact_ids() -> None:
+    """Require the immutable artifact ID each packaging job reported for this scope.
+
+    Publish downloads by these IDs rather than by name. An empty ID would make
+    download-artifact fetch every artifact in the run, so it is refused here.
+    """
+    scope = os.environ["RELEASE_SCOPE"]
+    if scope not in ("full", "multiplatform-alpha", "windows-alpha"):
+        raise ValueError(f"Unknown release scope: {scope}")
+    required = ("Windows-x64",) if scope == "windows-alpha" else RELEASE_ARTIFACT_PLATFORMS
+    seen: list[str] = []
+    for platform in RELEASE_ARTIFACT_PLATFORMS:
+        value = os.environ.get("ARTIFACT_ID_" + platform.replace("-", "_"), "")
+        if platform in required:
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError(f"Missing immutable release artifact ID for {platform}.")
+            seen.append(value)
+        elif value:
+            raise ValueError(f"Unexpected release artifact ID for {platform} in the {scope} scope.")
+    if len(set(seen)) != len(seen):
+        raise ValueError("Two release platforms reported the same artifact ID.")
+    # Each Raspberry Pi OS leg reports the Linux-arm64 artifact ID it tested;
+    # the aggregate matrix result alone is not trusted.
+    arm64 = os.environ.get("ARTIFACT_ID_Linux_arm64", "")
+    for release in PI_OS_RELEASES:
+        tested = os.environ.get("PI_OS_TESTED_" + release, "")
+        if scope == "windows-alpha":
+            if tested:
+                raise ValueError(f"Unexpected Raspberry Pi OS {release} result in the windows-alpha scope.")
+        elif tested != arm64:
+            raise ValueError(f"Raspberry Pi OS {release} did not pass on the Linux-arm64 artifact being published.")
+
+
+def merge_release_artifacts() -> None:
+    """Flatten per-job release artifacts, refusing a file name delivered twice.
+
+    download-artifact's merge-multiple silently lets a later artifact overwrite an
+    earlier file of the same name; publish would then hash whichever bytes won.
+    """
+    source = ROOT / ".release-download"
+    out = final_dir()
+    if any(out.iterdir()):
+        raise ValueError("The final release directory must start empty.")
+    owners: dict[str, Path] = {}
+    for artifact in sorted(source.iterdir()):
+        if artifact.is_symlink() or not artifact.is_dir() or not artifact.name.startswith("release-"):
+            raise ValueError(f"Unexpected release download entry: {artifact.name}")
+        for item in sorted(artifact.iterdir()):
+            if item.is_symlink() or not item.is_file():
+                raise ValueError(f"Unexpected entry in {artifact.name}: {item.name}")
+            if item.name in owners:
+                raise ValueError(f"{item.name} was delivered by both {owners[item.name].parent.name} and {artifact.name}.")
+            owners[item.name] = item
+    if not owners:
+        raise ValueError("No release artifacts were downloaded.")
+    for name, item in owners.items():
+        shutil.copyfile(item, out / name)
 
 
 def publish() -> None:
@@ -317,7 +462,7 @@ def publish() -> None:
     elif scope == "multiplatform-alpha":
         platforms = ("Manual-test alpha for all three desktop families. Windows: signed x64 ZIP. "
                      "macOS: UNSIGNED and not notarized Apple Silicon and Intel app ZIPs. "
-                     "Linux: UNSIGNED x64 DEB/AppImage with SHA-256 checksums. "
+                     "Linux: UNSIGNED x64 and arm64 (64-bit Raspberry Pi OS) DEB/AppImage with SHA-256 checksums. "
                      "The macOS and Linux filenames and metadata intentionally identify their trust state.")
         install_notes = ("For macOS, extract the app ZIP; because it has no Developer ID signature or "
                          "notarization, expect Gatekeeper to warn or block it. Use it only on a test system "
@@ -325,7 +470,7 @@ def publish() -> None:
                          "verifying SHA256SUMS.txt.\n\n")
     else:
         platforms = ("Windows: signed x64 ZIP. macOS: signed/notarized Apple Silicon and Intel DMGs. "
-                     "Linux: x64 DEB/AppImage with checksums, not OS-native signed.")
+                     "Linux: x64 and arm64 DEB/AppImage with checksums, not OS-native signed.")
     if scope != "multiplatform-alpha":
         install_notes = ""
     notes.write_text(f"MPD Viewer `{tag}` from `{head}`.\n\n" + platforms + "\n\n"
@@ -400,13 +545,13 @@ def publish() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=["check-version", "require-lock", "pin-rust", "gate", "require-env",
-                                        "stage-ci", "package-windows", "package-macos-unsigned", "package-linux", "publish"])
+                                        "stage-ci", "stage-ci-linux-packages", "package-windows", "package-macos-unsigned", "package-linux", "require-artifact-ids", "merge-release-artifacts", "publish"])
     p.add_argument("names", nargs="*")
     p.add_argument("--platform")
     a = p.parse_args()
     if a.command == "check-version": print(version())
     elif a.command == "require-env": require_env(a.names)
-    elif a.command in ("stage-ci", "package-macos-unsigned"): globals()[a.command.replace("-", "_")](a.platform)
+    elif a.command in ("stage-ci", "stage-ci-linux-packages", "package-macos-unsigned", "package-linux"): globals()[a.command.replace("-", "_")](a.platform)
     else: globals()[a.command.replace("-", "_")]()
 
 if __name__ == "__main__":
